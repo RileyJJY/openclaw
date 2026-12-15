@@ -6,6 +6,8 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import {
+  OOM_SCORE_RESTORE_EXEC_ENV_SCRIPT,
+  OOM_SCORE_WRAP_SCRIPT,
   resolveOomScoreWrappedCommand,
   spawnWithInheritedOomScore,
 } from "./linux-oom-score-spawn.js";
@@ -16,7 +18,7 @@ import {
   type OomScoreAdjustedSpawn,
 } from "./linux-oom-score.js";
 
-const wrapScript = 'echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec "$0" "$@"';
+const wrapScript = 'echo 1000 2>/dev/null > /proc/self/oom_score_adj; exec "$0" "$@"';
 const carrierPrefix = "OC_INTERNAL_OOM_EXEC_";
 const linux = { platform: "linux", env: {}, shellAvailable: () => true } as const;
 const bashAvailable = fs.existsSync("/bin/bash");
@@ -56,6 +58,33 @@ it.each([
 ])("rejects unrelated/incomplete wrapper ($command, $args)", ({ command, args }) => {
   expect(resolveOomScoreWrappedCommand(command, args)).toBeUndefined();
 });
+
+it.runIf(process.platform === "linux" && bashAvailable)(
+  "keeps blocked OOM score writes out of the child stderr",
+  () => {
+    const deniedTarget = path.join(tempDirs.make("openclaw-oom-"), "directory-target");
+    fs.mkdirSync(deniedTarget);
+    const scripts = [OOM_SCORE_WRAP_SCRIPT, OOM_SCORE_RESTORE_EXEC_ENV_SCRIPT];
+
+    for (const script of scripts) {
+      const child = spawnSync(
+        "/bin/bash",
+        [
+          "-c",
+          script.replace("/proc/self/oom_score_adj", deniedTarget),
+          "/bin/sh",
+          "-c",
+          "printf child-ok",
+        ],
+        { argv0: "sh", encoding: "utf8" },
+      );
+
+      expect(child.status).toBe(0);
+      expect(child.stdout).toBe("child-ok");
+      expect(child.stderr).toBe("");
+    }
+  },
+);
 
 it("adjusts a distinct child argv0 without a shell", () => {
   const argv0 = "/opt/shims/claude";
