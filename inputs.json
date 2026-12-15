@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "focused",
+  "head": "cefbc6ac4c0e8cb0560b3a480b64fd60cf2f275a",
+  "base": "c72f487f47c97b44d011eef9150ca0d6a2a16a29",
+  "tests": [
+    "src/snapshot/git-backup-ownership.test.ts"
+  ],
+  "proofSha256": "e8fa3e626fa036d737de11b21518d8422cad678f60c2090f389697610692aa6f"
+}
