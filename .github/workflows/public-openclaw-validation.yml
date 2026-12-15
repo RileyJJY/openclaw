@@ -1,0 +1,78 @@
+name: OpenClaw public focused validation
+on:
+  push:
+    branches: ['auto-pr-validation/**']
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.repository == 'RileyJJY/openclaw'
+    name: Validate (${{ matrix.side }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, candidate]
+    steps:
+      - name: Checkout reviewed validation inputs
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Run isolated focused validation
+        shell: bash
+        env:
+          PROOF_SIDE: ${{ matrix.side }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          stop_token="$(cat /proc/sys/kernel/random/uuid)"
+          echo "::stop-commands::$stop_token"
+          docker run --rm -i --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,src=$work,dst=/work" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/inputs.json,dst=/inputs.json,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/proof.sh,dst=/proof.sh,readonly" \
+            -e HOME=/work/home -e CI=true -e PROOF_SIDE \
+            node:24.22.1-trixie bash -euo pipefail -s <<'SH'
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}"
+          test ! -e /var/run/docker.sock
+          mkdir -p "$HOME" /work/repo /work/bin
+          node -e '
+            const fs = require("node:fs");
+            const x = JSON.parse(fs.readFileSync("/inputs.json", "utf8"));
+            const side = process.env.PROOF_SIDE;
+            if (!/^[a-f0-9]{40}$/.test(x.head) || !/^[a-f0-9]{40}$/.test(x.base)
+                || x.profile !== "focused" || !["base", "candidate"].includes(side)
+                || !Array.isArray(x.tests) || !x.tests.length
+                || x.tests.some(t => typeof t !== "string" || !/^src\/[A-Za-z0-9_./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(t) || t.split("/").includes(".."))) process.exit(1);
+            const sha = require("node:crypto").createHash("sha256").update(fs.readFileSync("/proof.sh")).digest("hex");
+            if (sha !== x.proofSha256) process.exit(1);
+            fs.writeFileSync("/work/target", side === "base" ? x.base : x.head);
+            fs.writeFileSync("/work/tests", x.tests.join("\n") + "\n");
+          '
+          target="$(cat /work/target)"
+          cd /work/repo
+          git init -q
+          if [[ "$PROOF_SIDE" == base ]]; then
+            git remote add origin https://github.com/openclaw/openclaw.git
+          else
+            git remote add origin https://github.com/RileyJJY/openclaw.git
+          fi
+          git fetch -q --no-tags --depth=1 --filter=blob:none origin "$target"
+          test "$(git rev-parse FETCH_HEAD)" = "$target"
+          git switch -q --detach "$target"
+          printf 'Validating %s %s\n' "$PROOF_SIDE" "$target"
+          export PATH=/work/bin:$PATH
+          corepack enable --install-directory /work/bin
+          pnpm install --frozen-lockfile --store-dir /work/store
+          if [[ "$PROOF_SIDE" == candidate ]]; then
+            mapfile -t tests < /work/tests
+            pnpm test "${tests[@]}" --maxWorkers=1
+          fi
+          bash -euo pipefail /proof.sh
+          SH
+          echo "::$stop_token::"
