@@ -252,6 +252,36 @@ async function commitGitBackup(params: {
         timeoutMs: gitBackupContentTimeout(bytes),
       },
     );
+    const stagedEntries = await requireGit(params.repositoryPath, ["ls-files", "--stage", "-z"], {
+      env,
+    });
+    const stagedBlobs = new Map(
+      stagedEntries
+        .split("\0")
+        .filter(Boolean)
+        .map((entry) => {
+          const separator = entry.indexOf("\t");
+          const metadata = entry.slice(0, separator).split(" ");
+          return [entry.slice(separator + 1), metadata[1]] as const;
+        }),
+    );
+    const stagedFiles = params.paths.filter((file) => stagedBlobs.has(file));
+    if (stagedFiles.length > 0) {
+      const unfilteredBlobs = await requireGit(
+        params.repositoryPath,
+        ["hash-object", "--no-filters", "--", ...stagedFiles],
+        { timeoutMs: gitBackupContentTimeout(bytes) },
+      );
+      const rawBlobIds = unfilteredBlobs.split("\n");
+      for (const [index, file] of stagedFiles.entries()) {
+        if (stagedBlobs.get(file) === rawBlobIds[index]) {
+          continue;
+        }
+        throw new Error(
+          `Git backup artifact ${file} was transformed by a Git clean filter; remove it from Git LFS tracking and retry the backup.`,
+        );
+      }
+    }
     const changed = await runGit(params.repositoryPath, ["diff", "--cached", "--quiet"], { env });
     if (changed.code === 0) {
       return undefined;

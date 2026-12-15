@@ -270,6 +270,25 @@ it("replaces owned directory entries without overwriting hardlink aliases", asyn
   await expectContents(payload, '{"id":1,"value":"updated"}\n');
 });
 
+it("rejects table artifacts transformed by a Git clean filter before committing", async () => {
+  const { repositoryPath, agent, git, repoFile, backup, updateAgent } = await fixture(false);
+  await backup();
+  updateAgent();
+  const file = "agents/main/tables/payload.jsonl";
+  const artifact = repoFile(file);
+  await fs.writeFile(repoFile(".gitattributes"), "*.jsonl filter=test-lfs\n");
+  await git("config", "filter.test-lfs.clean", "printf 'version https://git-lfs.github.com/spec/v1\\n'");
+  await git("config", "filter.test-lfs.required", "true");
+  const head = await git("rev-parse", "HEAD");
+
+  await expect(backup()).rejects.toThrow(/transformed by a Git clean filter/u);
+  expect(await git("rev-parse", "HEAD")).toBe(head);
+  expect(await fs.readFile(artifact, "utf8")).not.toMatch(/^version https:\/\/git-lfs\.github\.com\/spec\/v1/u);
+  await expect(
+    verifyGitBackupRef({ repositoryPath, identity: agent.identity }),
+  ).resolves.toMatchObject({ commit: head });
+});
+
 it.each(["missing", "stale"])(
   "rejects a commit with a %s table after a hook unstages it",
   async (condition) => {
