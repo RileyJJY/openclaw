@@ -5,6 +5,89 @@ import { createControlUiE2eSuite } from "./control-ui-e2e-suite.test-support.ts"
 const suite = createControlUiE2eSuite({ name: "Attachment failure announcements" });
 
 suite.define(() => {
+  it("announces delivered media after streaming without reading its directive", () =>
+    suite.withPage(
+      { locale: "en-US", serviceWorkers: "block", viewport: { width: 1280, height: 900 } },
+      async ({ page }) => {
+        const message = (id: string, seq: number, content: unknown) => ({
+          role: "assistant",
+          timestamp: Date.now(),
+          __openclaw: { id, seq },
+          content,
+        });
+        const existing = message("previous-reply", 1, "Previous answer.");
+        const gateway = await installMockGateway(page, { historyMessages: [existing] });
+        await page.goto(`${suite.server.baseUrl}chat`);
+        await page.getByText("Previous answer.", { exact: true }).waitFor();
+
+        const announcement = page.locator(".chat-transcript-announcement");
+        expect(await announcement.textContent()).toBe("");
+        await page.locator(".agent-chat__composer-combobox textarea").fill("Send my report");
+        await page.getByRole("button", { name: "Send message" }).click();
+        const request = await gateway.waitForRequest("chat.send");
+        const runId = (request.params as { idempotencyKey: string }).idempotencyKey;
+        const directive = "Your report.\nMEDIA:/media/outbound/report.png";
+        await gateway.emitGatewayEvent("chat", {
+          runId,
+          sessionKey: "agent:main:main",
+          state: "delta",
+          deltaText: directive,
+          message: { ...message("delivered-reply", 3, directive), runId },
+          messageId: "delivered-reply",
+          messageSeq: 3,
+        });
+        await expect.poll(() => announcement.textContent()).toContain("Your report.");
+        const streamedAnnouncement = (await announcement.textContent()) ?? "";
+        expect(streamedAnnouncement, "streamed MEDIA directive must be filtered from the live region").not.toContain(
+          "MEDIA:",
+        );
+        expect(streamedAnnouncement).not.toContain("/media/outbound");
+
+        const delivered = {
+          ...message("delivered-reply", 3, [
+            { type: "text", text: "Your report." },
+            {
+              type: "attachment",
+              attachment: {
+                kind: "image",
+                label: "report.png",
+                mimeType: "image/png",
+                url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=",
+              },
+            },
+          ]),
+          runId,
+          phase: "final_answer",
+        };
+        await gateway.setHistoryMessages([existing, delivered]);
+        await gateway.emitGatewayEvent("chat", {
+          runId,
+          sessionKey: "agent:main:main",
+          state: "final",
+          message: delivered,
+          messageId: "delivered-reply",
+          messageSeq: 3,
+        });
+        await expect.poll(() => announcement.textContent()).toContain("report.png");
+        const deliveredAnnouncement = (await announcement.textContent()) ?? "";
+        expect(deliveredAnnouncement).not.toContain("MEDIA:");
+        expect(deliveredAnnouncement).not.toContain("/media/outbound");
+
+        const plainReply = message("plain-reply", 4, [{ type: "text", text: "A plain reply." }]);
+        await gateway.setHistoryMessages([existing, delivered, plainReply]);
+        await gateway.emitGatewayEvent("session.message", {
+          message: plainReply,
+          sessionKey: "agent:main:main",
+          messageId: "plain-reply",
+          messageSeq: 4,
+          activeRunIds: [],
+          hasActiveRun: false,
+        });
+        await expect.poll(() => announcement.textContent()).toBe("A plain reply.");
+      },
+    ),
+  );
+
   it.each(["ordinary", "completed"])(
     "announces a long %s reply's named failure without announcing initial history",
     (flow) =>

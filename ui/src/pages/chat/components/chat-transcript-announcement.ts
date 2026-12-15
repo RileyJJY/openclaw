@@ -1,11 +1,10 @@
-import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { readModelFallbackNotice } from "../../../../../src/shared/model-fallback-notice.js";
 import { t } from "../../../i18n/index.ts";
 import { registerChatComposerEnglish } from "../../../i18n/locales/en-chat-composer.ts";
 import { registerChatMessageMetadataEnglish } from "../../../i18n/locales/en-chat-message-metadata.ts";
 import { extractTextCached } from "../../../lib/chat/message-extract.ts";
-import { normalizeAttachmentContentBlock } from "../../../lib/chat/message-normalizer-attachments.ts";
+import { normalizeMessage } from "../../../lib/chat/message-normalizer.ts";
 import { chatItemGroups } from "../chat-agent-run-grouping.ts";
 import type { SystemEventRenderItem } from "../chat-system-event-grouping.ts";
 import { transcriptMessageSourceKey } from "../chat-thread-item-identity.ts";
@@ -23,6 +22,7 @@ registerChatMessageMetadataEnglish();
 type AnnouncementPart = {
   key: string;
   text: string;
+  attachments?: readonly string[];
 };
 
 export type TranscriptAnnouncement = {
@@ -37,12 +37,8 @@ type ChatRenderItem = SystemEventRenderItem;
 const ANNOUNCEMENT_MAX_CHARS = 500;
 
 function assistantMessageAttachmentFailureText(message: unknown): string | null {
-  const rawContent = asOptionalRecord(message)?.content;
-  const content: unknown[] = Array.isArray(rawContent) ? rawContent : [];
-  const failures = content.flatMap((item) =>
-    (normalizeAttachmentContentBlock(item) ?? []).filter(
-      (block) => block.type === "attachment_error",
-    ),
+  const failures = normalizeMessage(message).content.filter(
+    (block) => block.type === "attachment_error",
   );
   const failureText = failures
     .map(
@@ -53,19 +49,56 @@ function assistantMessageAttachmentFailureText(message: unknown): string | null 
   return failureText || null;
 }
 
-function assistantMessageAnnouncementText(message: unknown): string | null {
-  const text = extractTextCached(message)?.trim();
+function assistantMessageProseText(message: unknown): string | null {
+  const text = normalizeMessage(message).content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text.trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+  return text || null;
+}
+
+function assistantMessageAnnouncementText(message: unknown): {
+  text: string;
+  attachments: string[];
+} | null {
+  const content = normalizeMessage(message).content;
+  const text = content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text.trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
   const failureText = assistantMessageAttachmentFailureText(message);
-  return [failureText, text].filter(Boolean).join(" ") || null;
+  const attachments = content
+    .filter((block) => block.type === "attachment")
+    .map((block) => block.attachment.label.trim())
+    .filter(Boolean);
+  const announcement = [failureText, text, attachments.join(" ")].filter(Boolean).join(" ");
+  return announcement ? { text: announcement, attachments } : null;
+}
+
+function assistantMessageFailureAnnouncement(message: unknown): {
+  text: string;
+  attachments: string[];
+} | null {
+  const text = assistantMessageAttachmentFailureText(message);
+  return text ? { text, attachments: [] } : null;
 }
 
 export function latestTranscriptAnnouncement(
   items: readonly ChatRenderItem[],
   liveItem?: ChatRenderItem,
 ): AnnouncementPart | null {
-  const announcement = (key: string, text: string): AnnouncementPart => ({
+  const announcement = (
+    key: string,
+    text: string,
+    attachments: readonly string[] = [],
+  ): AnnouncementPart => ({
     key,
     text: truncateUtf16Safe(text, ANNOUNCEMENT_MAX_CHARS),
+    ...(attachments.length > 0 ? { attachments } : {}),
   });
   for (let itemIndex = items.length - 1; itemIndex >= 0; itemIndex -= 1) {
     const base = items[itemIndex];
@@ -77,11 +110,11 @@ export function latestTranscriptAnnouncement(
     if (item.kind === "agent-run-frame") {
       if (item.outcome.kind === "completed") {
         const owner = item.outcome.actionOwner;
-        const text = owner ? assistantMessageAnnouncementText(owner.message) : null;
-        if (owner && text) {
-          return announcement(owner.key, text);
+        const parts = owner ? assistantMessageAnnouncementText(owner.message) : null;
+        if (owner && parts) {
+          return announcement(owner.key, parts.text, parts.attachments);
         }
-        messageText = assistantMessageAttachmentFailureText;
+        messageText = assistantMessageFailureAnnouncement;
       }
       if (item.outcome.kind === "failed") {
         continue;
@@ -94,7 +127,10 @@ export function latestTranscriptAnnouncement(
             (streamPart) => streamPart.kind === "stream" && streamPart.text.trim(),
           );
           if (text?.kind === "stream") {
-            return announcement(text.key, text.text.trim());
+            const prose = assistantMessageProseText({ role: "assistant", content: text.text });
+            if (prose) {
+              return announcement(text.key, prose);
+            }
           }
         }
         continue;
@@ -131,9 +167,9 @@ export function latestTranscriptAnnouncement(
         }
         for (let index = group.messages.length - 1; index >= 0; index -= 1) {
           const source = group.messages[index];
-          const text = messageText(source?.message);
-          if (text) {
-            return announcement(source?.key ?? group.key, text);
+          const parts = messageText(source?.message);
+          if (parts) {
+            return announcement(source?.key ?? group.key, parts.text, parts.attachments);
           }
         }
       }
@@ -158,6 +194,7 @@ export class TranscriptAnnouncementState {
   private fallbackKey?: string;
   private pendingAttempts?: { runId: string; models: Set<string> };
   private lastMessage: unknown;
+  private replyAttachments = new Set<string>();
   current: { text: string } | null = null;
 
   sync(announcement: TranscriptAnnouncement | null, announce: boolean): void {
@@ -171,6 +208,7 @@ export class TranscriptAnnouncementState {
     const fallback = announcement?.fallback;
     if (this.replyKey === undefined || !announce) {
       this.replyKey = reply?.key ?? null;
+      this.replyAttachments = new Set(reply?.attachments ?? []);
       this.fallbackKey = fallback?.key;
       this.current = null;
       return;
@@ -183,6 +221,10 @@ export class TranscriptAnnouncementState {
       }
     }
     const newReply = reply && reply.key !== this.replyKey;
+    const newReplyAttachments =
+      reply && reply.key === this.replyKey
+        ? (reply.attachments ?? []).filter((attachment) => !this.replyAttachments.has(attachment))
+        : [];
     const attempt = announcement?.attempt;
     const saved = announcement?.saved;
     const newFallback = fallback && fallback.key !== this.fallbackKey;
@@ -208,7 +250,15 @@ export class TranscriptAnnouncementState {
       }
       this.pendingAttempts.models.add(attempt.model);
     }
-    if (newReply || newAttempt || (newFallback && !alreadyAnnounced)) {
+    if (
+      newReply ||
+      newAttempt ||
+      (newFallback && !alreadyAnnounced) ||
+      newReplyAttachments.length > 0
+    ) {
+      this.replyAttachments = new Set(
+        newReply ? (reply?.attachments ?? []) : [...this.replyAttachments, ...newReplyAttachments],
+      );
       this.replyKey = reply?.key ?? this.replyKey;
       const modelText = newAttempt
         ? attempt.text
@@ -216,6 +266,7 @@ export class TranscriptAnnouncementState {
       const text = [
         modelText && truncateUtf16Safe(modelText, ANNOUNCEMENT_MAX_CHARS),
         newReply && reply.text,
+        !newReply && newReplyAttachments.length > 0 && newReplyAttachments.join(" "),
       ]
         .filter(Boolean)
         .join(" ");
