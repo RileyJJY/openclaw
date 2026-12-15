@@ -775,6 +775,24 @@ describe("agents.delete", () => {
   const recoveryHarness = createHarness();
   registerAgentDeleteDrainRecoveryTests(recoveryHarness);
 
+  it("rejects a deletion target that normalizes to another agent before cleanup", async () => {
+    const respond = await call("agents.delete", { agentId: "test-agent 中文" });
+
+    expectRespondErrorContaining(respond, 'agent "test-agent 中文" not found');
+    expectUncalled(
+      mocks.cronRemoveAgentJobsTransactional,
+      mocks.writeConfigFile,
+      mocks.movePathToTrash,
+      mocks.beginAgentDeletionFinish,
+    );
+  });
+
+  it("preserves case-insensitive matching for exact agent ids", async () => {
+    const respond = await call("agents.delete", { agentId: "TEST-AGENT" });
+
+    expectRespondOk(respond, { ok: true, agentId: "test-agent" });
+  });
+
   it("rejects deleting the auth-inheritance owner before starting cleanup", async () => {
     mocks.sharedAuthStoreOwnership = { location: "state-db" };
     mocks.loadConfigReturn = agentConfig(

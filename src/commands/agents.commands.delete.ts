@@ -113,7 +113,7 @@ export async function agentsDeleteCommand(opts: AgentsDeleteOptions) {
   }
 
   const normalized = normalizeAgentIdStrict(input);
-  if (!normalized.ok) {
+  if (!normalized.ok || normalized.value !== input.toLowerCase()) {
     failAgentsDelete(
       `Agent "${input}" not found. Run ${formatCliCommand("openclaw agents list")} to see configured agents.`,
     );

@@ -313,7 +313,7 @@ export const agentsHandlers: GatewayRequestHandlers = {
     };
     const cfg = context.getRuntimeConfig();
     const normalized = normalizeAgentIdStrict(params.agentId);
-    if (!normalized.ok) {
+    if (!normalized.ok || normalized.value !== params.agentId.toLowerCase()) {
       respondAgentNotFound(respond, params.agentId);
       return;
     }
