@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "focused",
+  "head": "75e5a843e130fd7b2a15a5942444b3db9a34c910",
+  "base": "cd32f673cd42003f76d5b93cd9c3eadc4411288a",
+  "tests": [
+    "src/gateway/server-methods/agents-mutate.test.ts"
+  ],
+  "proofSha256": "5fc89ac1bf69abfa8d7272094c95eeec9a487ed9435f0089b1fc506f95bc4796"
+}
