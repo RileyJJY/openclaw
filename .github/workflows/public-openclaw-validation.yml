@@ -1,0 +1,138 @@
+name: OpenClaw public changed validation
+on:
+  push:
+    branches: ['auto-pr-validation/**']
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.repository == 'RileyJJY/openclaw'
+    name: Validate (${{ matrix.side }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, candidate]
+    steps:
+      - name: Checkout reviewed validation inputs
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Run isolated focused validation
+        shell: bash
+        env:
+          PROOF_SIDE: ${{ matrix.side }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          stop_token="$(cat /proc/sys/kernel/random/uuid)"
+          echo "::stop-commands::$stop_token"
+          docker build --pull --tag openclaw-validation:changed - <<'DOCKER'
+          FROM node:24.22.1-trixie
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends \
+                ripgrep libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libcups2t64 libdbus-1-3 \
+                libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 \
+                libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 \
+                fonts-liberation \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKER
+          docker run --rm -i --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,src=$work,dst=/work" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/inputs.json,dst=/inputs.json,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/proof.sh,dst=/proof.sh,readonly" \
+            -e HOME=/work/home -e CI=true -e PROOF_SIDE \
+            openclaw-validation:changed bash -euo pipefail -s <<'SH'
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}"
+          test ! -e /var/run/docker.sock
+          command -v rg >/dev/null
+          mkdir -p "$HOME" /work/repo /work/bin
+          node -e '
+            const fs = require("node:fs");
+            const x = JSON.parse(fs.readFileSync("/inputs.json", "utf8"));
+            const side = process.env.PROOF_SIDE;
+            if (!/^[a-f0-9]{40}$/.test(x.head) || !/^[a-f0-9]{40}$/.test(x.base)
+                || x.profile !== "changed" || !["base", "candidate"].includes(side)
+                || !Array.isArray(x.tests) || !x.tests.length
+                || x.tests.some(t => typeof t !== "string" || !/^(?:src|ui\/src)\/[A-Za-z0-9_./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(t) || t.split("/").includes(".."))) process.exit(1);
+            const sha = require("node:crypto").createHash("sha256").update(fs.readFileSync("/proof.sh")).digest("hex");
+            if (sha !== x.proofSha256) process.exit(1);
+            fs.writeFileSync("/work/target", side === "base" ? x.base : x.head);
+            fs.writeFileSync("/work/tests", x.tests.join("\n") + "\n");
+          '
+          target="$(cat /work/target)"
+          cd /work/repo
+          git init -q
+          if [[ "$PROOF_SIDE" == base ]]; then
+            git remote add origin https://github.com/openclaw/openclaw.git
+          else
+            git remote add origin https://github.com/RileyJJY/openclaw.git
+          fi
+          git fetch -q --no-tags --depth=64 --filter=blob:none origin "$target"
+          test "$(git rev-parse FETCH_HEAD)" = "$target"
+          git switch -q --detach "$target"
+          printf 'Validating %s %s\n' "$PROOF_SIDE" "$target"
+          export PATH=/work/bin:$PATH
+          corepack enable --install-directory /work/bin
+          pnpm install --frozen-lockfile --store-dir /work/store
+          if [[ "$PROOF_SIDE" == candidate ]] && grep -Eq '^ui/src/e2e/.*\.e2e\.test\.' /work/tests; then
+            export PLAYWRIGHT_BROWSERS_PATH=/work/browsers
+            pnpm exec playwright install chromium
+            pnpm ui:build
+          fi
+          if [[ "$PROOF_SIDE" == candidate ]]; then
+            mapfile -t tests < /work/tests
+            base="$(node -p 'require("/inputs.json").base')"
+            git fetch -q --no-tags --depth=1 --filter=blob:none https://github.com/openclaw/openclaw.git "$base"
+            test "$(git merge-base "$base" HEAD)" = "$base"
+            git update-ref refs/remotes/origin/main "$base"
+            OPENCLAW_CHECK_CHANGED_SKIP_DEADCODE=1 pnpm check:changed --base "$base" --head HEAD
+            if git diff --name-only "$base" HEAD | grep -q '^src/'; then
+              deadcode_base=/work/deadcode-base
+              git worktree add -q --detach "$deadcode_base" "$base"
+              ln -s /work/repo/node_modules "$deadcode_base/node_modules"
+              if [[ -d /work/repo/ui/node_modules ]]; then
+                ln -s /work/repo/ui/node_modules "$deadcode_base/ui/node_modules"
+              fi
+              run_deadcode_report() {
+                local tree=$1 output=$2 status=0
+                (cd "$tree" && pnpm deadcode:exports) >"$output" 2>&1 || status=$?
+                if rg -q 'deadcode .* (failed|could not)|could not resolve workspace modules|produced no export sections|exited with status' "$output"; then
+                  cat "$output"
+                  echo "dead export scan failed outside its report" >&2
+                  exit 1
+                fi
+                if ! rg -Fq '[deadcode] Knip script unused-export scan passed with 0 entries.' "$output" \
+                  || ! rg -q 'production unused-export scan( passed with 0 entries\.|:| still running after )' "$output" \
+                  || ! rg -q 'full-tree unused-export scan( passed with 0 entries\.|:| still running after )' "$output"; then
+                  cat "$output"
+                  echo "dead export scan did not complete all three lanes" >&2
+                  exit 1
+                fi
+                if (( status != 0 )) && ! rg -q '^Unused exports are not allowed:$' "$output"; then
+                  cat "$output"
+                  echo "dead export scan exited without an unused-export report" >&2
+                  exit 1
+                fi
+                sed -n '/^Unused exports are not allowed:$/,/^Delete the exports or model their real production consumers in Knip\.$/p' "$output" \
+                  | sed '1d;$d' | LC_ALL=C sort >"$output.entries"
+              }
+              run_deadcode_report /work/repo /work/deadcode-candidate.log
+              run_deadcode_report "$deadcode_base" /work/deadcode-base.log
+              if ! diff -u /work/deadcode-base.log.entries /work/deadcode-candidate.log.entries; then
+                echo "candidate introduced or removed dead exports relative to the pinned base" >&2
+                exit 1
+              fi
+              git worktree remove --force "$deadcode_base"
+              echo "dead export scan matches the pinned base report"
+            fi
+            pnpm test "${tests[@]}" --maxWorkers=1
+          fi
+          bash -euo pipefail /proof.sh
+          SH
+          echo "::$stop_token::"
