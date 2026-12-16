@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "focused",
+  "head": "9d1c1e44fba5c53cbcc5ea90caf2d7327d8ad903",
+  "base": "ea5fa5f064e3bd10f1ff03ddd35d5fd3977fa790",
+  "tests": [
+    "src/gateway/cron-stream-source-authority.test.ts"
+  ],
+  "proofSha256": "7f94c6e41604ddbd59d93407eedee2186b81d6cdc6789b718a1bfde9bc1e3de5"
+}
