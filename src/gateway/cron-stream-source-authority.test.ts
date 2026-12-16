@@ -595,6 +595,50 @@ it.each(["revoked", "unavailable"] as const)(
   },
 );
 
+it("retries native stream startup while the Gateway context is unavailable", async () => {
+  await withOpenClawTestState({ scenario: "minimal" }, async ({ stateDir }) => {
+    const profile = ensureProfileForEmail("stream-context-retry@example.test");
+    const context = createContext();
+    const cron = createCron(path.join(stateDir, "cron", "jobs.json"));
+    context.cron = cron;
+    const captured = await recoveryFixture(stateDir, profile.id, { context });
+    const clock = createGatewaySchedulerClock(Date.now());
+    let contextPublished = false;
+    const fixture = createCronStreamWatcherFixture({
+      resolveGatewayContext: () => (contextPublished ? context : undefined),
+      scheduler: createTestGatewayScheduler(clock.clock),
+    });
+    try {
+      const created: CronStoredJob = await cron.add(job(), {
+        operatorSource: source(captured.snapshot),
+        streamOperatorSource: captured.snapshot,
+      });
+
+      await expect(fixture.watchers.start(created)).rejects.toSatisfy(
+        isOperatorAuthorityUnavailable,
+      );
+      expect(fixture.fake.spawn).not.toHaveBeenCalled();
+      expect(fixture.recordFailure).not.toHaveBeenCalled();
+      expect(cron.getJob(created.id)?.enabled).toBe(true);
+      await settle();
+      expect(fixture.watchers.inspect(created.id)).toMatchObject({
+        state: "backoff",
+        processAlive: false,
+        restartTimerPending: true,
+      });
+
+      contextPublished = true;
+      await clock.advanceTo(expectDefined(clock.armedAtMs, "Gateway context retry"));
+
+      expect(fixture.fake.spawn).toHaveBeenCalledOnce();
+      expect(fixture.recordFailure).not.toHaveBeenCalled();
+    } finally {
+      await fixture.watchers.stopAll("shutdown");
+      cron.stop();
+    }
+  });
+});
+
 it("refuses OCID recovery without the original private process source", async () => {
   const fake = fakeSupervisor();
   const fixture = createCronStreamWatcherFixture({ getProcessSupervisor: () => fake.supervisor });
