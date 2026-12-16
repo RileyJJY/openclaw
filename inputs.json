@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "changed",
+  "head": "b522266e5c1e676e838aa3e36c68530065e6b0e0",
+  "base": "7d07f670a5eb2e30359f5c19c2df00e3b04fdd42",
+  "tests": [
+    "src/agents/bash-tools.exec-gateway-approval.e2e.test.ts",
+    "src/infra/exec-approvals-store.read-worker.test.ts",
+    "src/gateway/server-methods/system-agent-completion.integration.test.ts",
+    "src/gateway/server-methods/system-agent-approval-authority.test.ts"
+  ],
+  "proofSha256": "47156396ff9122b9f509102e6ee9222ec3ab4894113cfd75e1fc1d6f59049c0f"
+}
