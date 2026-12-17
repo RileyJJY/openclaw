@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "changed",
+  "head": "1dd8a8e861644fca8c6315646bb8e39adec15670",
+  "base": "6a166047f70bb4b3bcb9d2928513c9abbd1f1d67",
+  "tests": [
+    "src/cli/error-format.test.ts",
+    "src/cli/channels-cli.test.ts"
+  ],
+  "proofSha256": "d4715844ab485fef8aef5a01acda19c506397f714f656eb15aa9337b26956b92"
+}
