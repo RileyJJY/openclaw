@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "focused",
+  "head": "c84646713bf747609e4f5a60c75f31ce3e40352b",
+  "base": "dac7d98148aa34d5fff80e8e3a0a9ba597975f2a",
+  "tests": [
+    "src/cli/error-format.test.ts"
+  ],
+  "proofSha256": "fa778778d4b744c8caf522d9ec53c168db7c7f65654e16f2d528701ccaa47f60"
+}
