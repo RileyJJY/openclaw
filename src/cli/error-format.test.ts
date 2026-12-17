@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { normalizeMessageChannel } from "../utils/message-channel-core.js";
 import { parseConfigSetValue } from "./config-cli-path.js";
+import { formatUnknownChannelMessage } from "./error-format.js";
 
 function readStrictJsonFailure(value: string): string {
   try {
@@ -29,4 +31,28 @@ describe("parseConfigSetValue strict JSON failures", () => {
     expect(message).toContain(`${"x".repeat(44)}...`);
     expect(message).not.toContain("\uD83D");
   });
+});
+
+describe("formatUnknownChannelMessage", () => {
+  it.each([
+    "!FakeRoomAbCdEfGhIjKlMnOpQrStUvWxYz12345:matrix.org",
+    "matrix:!FakeRoomAbCdEfGhIjKlMnOpQrStUvWxYz12345:matrix.org",
+    "room:#FakeAliasAbCdEfGhIjKlMnOpQrStUvWxYz12345:matrix.org",
+  ])("explains Matrix targets passed as channels: %s", (input) => {
+    const channel = normalizeMessageChannel(input);
+
+    expect(channel).toBe(input.toLowerCase());
+    const message = formatUnknownChannelMessage({ channel: channel ?? "" });
+    expect(message).toContain("Matrix room ID or alias");
+    expect(message).toContain('channel to "matrix"');
+    expect(message).toContain("exact-case value in the target field");
+    expect(message).not.toContain(input.toLowerCase());
+  });
+
+  it.each(["@syntheticmixedcaseuser:example.invalid", "-1001234567890", "not-installed"])(
+    "keeps non-Matrix unknown channels on the ordinary diagnostic path: %s",
+    (channel) => {
+      expect(formatUnknownChannelMessage({ channel })).toContain(`Unknown channel "${channel}"`);
+    },
+  );
 });

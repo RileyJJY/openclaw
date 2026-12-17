@@ -18,7 +18,18 @@ export function formatInvalidConfigPort(path: string): string {
   return `Invalid ${path} in config. Set ${path} to a number from 1 to 65535, or pass --port ${DEFAULT_GATEWAY_PORT_EXAMPLE}.`;
 }
 
+function looksLikeMatrixTargetChannel(channel: string): boolean {
+  let target = channel.trim();
+  while (/^(?:matrix|room):/i.test(target)) {
+    target = target.replace(/^[^:]+:/, "");
+  }
+  return /^[!#][^:\s]+:[^\s]+$/.test(target);
+}
+
 export function formatUnknownChannelMessage(params: { channel: string }): string {
+  if (looksLikeMatrixTargetChannel(params.channel)) {
+    return 'A Matrix room ID or alias was passed as the channel. Set channel to "matrix" and pass the exact-case value in the target field (CLI: --channel matrix --target <id>).';
+  }
   return `Unknown channel "${params.channel}". Run ${formatInlineCliCommand(
     "openclaw channels list --all",
   )} to see configured and installable channels.`;
