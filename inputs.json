@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "changed",
+  "head": "f3d1a1379396471b24742d9f19f4e9fa8972d22e",
+  "base": "a5065c41fc8af6712b6bcf61d493d9041a28179c",
+  "tests": [
+    "src/cli/update-cli.package-lifecycle.test.ts",
+    "src/cli/update-cli/update-command-package.test.ts",
+    "src/infra/update-run-reader.test.ts"
+  ],
+  "proofSha256": "a1164a3bf678e42ece0aca6480a420042fa7e75bdded888d17b4e084a5e31fcd"
+}
