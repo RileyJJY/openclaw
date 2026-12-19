@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "focused",
+  "head": "4754f26223fa7064b3a7d21d3f7d0c0a4f0749e3",
+  "base": "399c0601a0997d0952758dc5c79a757b90ccb067",
+  "tests": [
+    "src/cli/update-cli/update-command-service-selection.test.ts",
+    "src/cli/update-cli/update-command-fresh-preview.test.ts"
+  ],
+  "proofSha256": "c09bff5c82f351e79d23ae99572a1c7f59fa99cb010b4243793a2125b67cd71c"
+}
