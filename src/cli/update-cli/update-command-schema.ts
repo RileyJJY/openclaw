@@ -4,6 +4,7 @@ import type { LegacyConfigUpdatePlan } from "../../commands/doctor/legacy-config
 import { isNamedProfile, resolveStateDir } from "../../config/paths.js";
 import type { ConfigFileSnapshot, OpenClawConfig } from "../../config/types.openclaw.js";
 import { NODE_SERVICE_KIND } from "../../daemon/constants.js";
+import { assertServiceDefinitionWritable } from "../../daemon/service-types.js";
 import { resolveNodeService } from "../../daemon/node-service.js";
 import { mergeGatewayServiceEnv } from "../../daemon/service-env-merge.js";
 import {
@@ -499,6 +500,20 @@ export async function preflightUpdateCommandSchemas(params: {
           preflightNotes.push(
             `Gateway service targets ${inspectedService.serviceUpdateVerdict.root}; ${shouldRestart ? "would reconcile it with" : `restart is disabled; run ${formatCliCommand("openclaw doctor --fix", inspectedService.serviceEnv)} to reconcile it with`} the active installation ${root}.`,
           );
+        } else if (
+          process.platform === "linux" &&
+          updateInstallKind === "package" &&
+          inspectedService.serviceUpdateVerdict?.kind === "owned" &&
+          !inspectedService.serviceUpdateVerdict.refreshDefinition &&
+          inspectedService.serviceUpdateVerdict.definitionMutationCapability
+        ) {
+          try {
+            assertServiceDefinitionWritable(
+              inspectedService.serviceUpdateVerdict.definitionMutationCapability,
+            );
+          } catch (error) {
+            preflightNotes.push(`Would refuse update: ${formatErrorMessage(error)}`);
+          }
         }
       }
       const installedContexts = candidateAdmissionChecks?.includes("database-schema")

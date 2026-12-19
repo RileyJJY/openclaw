@@ -22,7 +22,9 @@ import {
   installFreshUpdateFixture,
   writeFreshJson,
 } from "./update-command-fresh.test-support.js";
+import { captureTargetDatabaseSchemaContext } from "./schema-preflight.js";
 import * as commandRun from "./update-command-run.js";
+import * as databaseContext from "./update-command-database-context.js";
 import { updateCommand } from "./update-command.js";
 
 const { fixture, dirs } = installFreshUpdateFixture();
@@ -43,6 +45,51 @@ function expectJson(result: unknown) {
 }
 
 describe("update command admission with fresh state", () => {
+  it.runIf(process.platform === "linux")(
+    "previews a package service-definition permission refusal with recovery guidance",
+    async () => {
+      const dropIn = path.join(
+        path.dirname(fixture.root),
+        ".config/systemd/user/openclaw-gateway.service.d/override.conf",
+      );
+      const inspectedService = {
+        running: true,
+        serviceEnv: { ...process.env },
+        serviceUpdateVerdict: {
+          kind: "owned" as const,
+          root: fixture.root,
+          fingerprint: "fixture",
+          refreshDefinition: false,
+          definitionMutationCapability: {
+            kind: "unknown" as const,
+            reason: "unsafe-permissions" as const,
+            artifact: "service-file" as const,
+            path: dropIn,
+          },
+        },
+      };
+      vi.mocked(databaseContext.inspectUpdateDatabaseContexts).mockImplementation(async () => ({
+        foreground: false,
+        service: inspectedService,
+        services: new Map([[fixture.root, inspectedService]]),
+        contexts: [await captureTargetDatabaseSchemaContext(process.env)],
+        managedEnv: undefined,
+      }));
+
+      await updateCommand({ dryRun: true, json: true, yes: true });
+
+      expectJson({
+        notes: expect.arrayContaining([
+          expect.stringContaining(
+            `Would refuse update: SERVICE_DEFINITION_UNKNOWN: [unsafe-permissions] The service file ${JSON.stringify(dropIn)}`,
+          ),
+          expect.stringContaining(`chmod go-w ${dropIn}`),
+        ]),
+      });
+      expectFreshStatePreserved(fixture);
+    },
+  );
+
   it("reports an invalid dev preview without creating runtime state", async () => {
     const config = writeStoredChannel("dev");
     const configBytes = fs.readFileSync(config, "utf8");

@@ -46,6 +46,7 @@ const cases: Scenario[] = [
   { platform: "linux" },
   { platform: "darwin" },
   { platform: "linux", fault: "sealed definition" },
+  { platform: "linux", fault: "unsafe permissions" },
   { platform: "linux", fault: "source checkout" },
   { platform: "win32" },
   { platform: "win32", sameRoot: true },
@@ -136,9 +137,19 @@ it.each(cases)(
           },
         }),
         readDefinitionMutationCapability: async () =>
-          fault === "sealed definition"
-            ? { kind: "sealed", reason: "foreign-owner" }
-            : { kind: "writable" },
+          fault === "unsafe permissions"
+            ? {
+                kind: "unknown",
+                reason: "unsafe-permissions",
+                artifact: "service-file",
+                path: path.join(
+                  home,
+                  ".config/systemd/user/openclaw-gateway.service.d/override.conf",
+                ),
+              }
+            : fault === "sealed definition"
+              ? { kind: "sealed", reason: "foreign-owner" }
+              : { kind: "writable" },
       });
       vi.spyOn(service, "resolveGatewayService").mockReturnValue(native);
       if (fault === "management refused") {
@@ -164,13 +175,14 @@ it.each(cases)(
       const prepared = await prepareUpdateCommand({ dryRun: true });
       const admissionRoot = resolveUpdateCommandAdmissionRoot(prepared);
       const env = await resolveUpdateCommandAdmissionEnv({ root: admissionRoot, opts: {} });
-      const selected = !fault || fault === "sealed definition";
+      const selected = !fault || fault === "sealed definition" || fault === "unsafe permissions";
       const rebind =
         selected &&
         !sameRoot &&
         runtime === "node" &&
         platform !== "win32" &&
         fault !== "sealed definition" &&
+        fault !== "unsafe permissions" &&
         (definition === "plain" || definition === "empty" || definition === "managedOverrides");
       const redirect = selected && !sameRoot && !rebind;
       const state = selected ? recordedState : path.join(home, ".openclaw");
@@ -208,7 +220,20 @@ it.each(cases)(
       if (selected) {
         expect(inspection.serviceUpdateVerdict).toMatchObject({
           root: recorded,
-          refreshDefinition: fault !== "sealed definition",
+          refreshDefinition: fault !== "sealed definition" && fault !== "unsafe permissions",
+          ...(fault === "unsafe permissions"
+            ? {
+                definitionMutationCapability: {
+                  kind: "unknown",
+                  reason: "unsafe-permissions",
+                  artifact: "service-file",
+                  path: path.join(
+                    home,
+                    ".config/systemd/user/openclaw-gateway.service.d/override.conf",
+                  ),
+                },
+              }
+            : {}),
         });
       } else if (fault !== "source checkout") {
         expect(inspection.serviceMutationSkipMessage).toContain("openclaw gateway stop");

@@ -4,6 +4,7 @@ import type { GatewayServiceDefinitionBackupReceipt } from "../../daemon/service
 import type {
   GatewayServiceCommandConfig,
   GatewayServiceState,
+  ServiceDefinitionMutationCapability,
   SystemdServiceIdentity,
 } from "../../daemon/service-types.js";
 import type {
@@ -31,6 +32,10 @@ export type ManagedGatewayUpdateVerdict =
       fingerprint: string;
       refreshDefinition: boolean;
       requiresInstallRootRefresh?: boolean;
+      definitionMutationCapability?: Exclude<
+        ServiceDefinitionMutationCapability,
+        { kind: "writable" }
+      >;
     }
   | { kind: "unresolved"; root: string; fingerprint: string }
   | { kind: "unavailable"; message: string; inspectionReason?: ServiceInspectionReason };

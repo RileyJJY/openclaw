@@ -339,6 +339,7 @@ export async function inspectManagedGatewayServiceBeforeUpdate(params: {
     return { kind: "foreign" };
   }
   const fingerprint = sha256Hex(serialized);
+  const definitionMutationCapability = state.definitionMutationCapability;
   return ownsRoot
     ? {
         kind: "owned",
@@ -349,6 +350,9 @@ export async function inspectManagedGatewayServiceBeforeUpdate(params: {
           (params.updateInstallKind === "package" ||
             (!command.programArguments.some((arg) => path.basename(arg) === GIT_RELEASE_LAUNCHER) &&
               !isForwardedServiceEntrypoint(command))),
+        ...(definitionMutationCapability && definitionMutationCapability.kind !== "writable"
+          ? { definitionMutationCapability }
+          : {}),
       }
     : { kind: "unresolved", root, fingerprint };
 }
