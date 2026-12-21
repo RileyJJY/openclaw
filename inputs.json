@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "focused",
+  "head": "719e0f372704a9442f208a1c71fb50d0df7331f6",
+  "base": "66f72fa004e243247bb4e1782c6a972fa5fcf35f",
+  "tests": [
+    "src/cli/config-recovery-hints.test.ts",
+    "src/cli/database-engine-selection.test.ts"
+  ],
+  "proofSha256": "d51c3ddbc00750c4d561391f629818ef99c1c27f289dbe5d2a1873a6a3691caa"
+}
