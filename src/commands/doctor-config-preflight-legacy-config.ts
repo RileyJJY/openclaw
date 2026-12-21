@@ -86,7 +86,7 @@ export async function migrateLegacyDoctorConfig(params: {
 }
 
 export function formatUnparseableConfigNextSteps(): string {
-  return `Inspect the exact parse error with ${formatCliCommand("openclaw config validate")}, then hand-edit the file; or move it aside and run ${formatCliCommand("openclaw onboard")} to generate a fresh config.`;
+  return `Inspect the exact parse error with ${formatCliCommand("openclaw config validate")}, then hand-edit the file or restore an intact adjacent openclaw.json.last-good or openclaw.json.bak copy. If no usable copy exists, move it aside and run ${formatCliCommand("openclaw onboard")} to generate a fresh config.`;
 }
 
 export async function hasDoctorConfigRecoveryWork(snapshot: ConfigFileSnapshot): Promise<boolean> {

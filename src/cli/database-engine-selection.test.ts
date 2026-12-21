@@ -207,12 +207,14 @@ describe("one-shot CLI engine selection", () => {
   );
 
   it.each([
-    { args: ["--non-interactive"], offersFix: true },
+    { args: ["--non-interactive"], offersFix: false },
     { args: ["--fix", "--non-interactive"], offersFix: false },
   ])("tells Doctor $args how to leave an unparseable config", async ({ args, offersFix }) => {
     await withState(async (state) => {
       const raw = '{\n  "gateway": { "port": 18789 }\n';
       await fs.writeFile(state.configPath, raw);
+      await fs.writeFile(`${state.configPath}.last-good`, '{"gateway":{"mode":"local","port":18789}}');
+      await fs.writeFile(`${state.configPath}.bak`, '{"gateway":{"mode":"local","port":18789}}');
       const writes: string[] = [];
       vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
         writes.push(String(chunk));
@@ -234,6 +236,8 @@ describe("one-shot CLI engine selection", () => {
       expect(output.includes("doctor --fix")).toBe(offersFix);
       if (!offersFix) {
         expect(output).toContain("Doctor cannot repair this file automatically");
+        expect(output).toContain("openclaw.json.last-good");
+        expect(output).toContain("openclaw.json.bak");
         expect(output).toContain("openclaw onboard");
       }
       expect(await fs.readFile(state.configPath, "utf8")).toBe(raw);

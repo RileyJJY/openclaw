@@ -14,7 +14,7 @@ export function formatInvalidConfigRepairHint(
     return "Resolve the read error shown above, then retry.";
   }
   if (snapshot.issues.some((issue) => issue.errorCode === "CONFIG_SOURCE_INVALID")) {
-    return `Edit the config file to correct the reported error, then rerun \`${formatCliCommand("openclaw config validate")}\`. To try automatic recovery first, run \`${formatCliCommand("openclaw doctor --fix")}\`.`;
+    return `Edit the config file to correct the reported error, or restore an intact adjacent .last-good or .bak copy, then rerun \`${formatCliCommand("openclaw config validate")}\`. Doctor cannot repair a config syntax error automatically.`;
   }
   return isPluginPackagingRuntimeOutputInvalidConfigSnapshot(snapshot)
     ? formatPluginPackagingRuntimeOutputRecoveryHint()
@@ -23,8 +23,8 @@ export function formatInvalidConfigRepairHint(
 
 export function formatInvalidConfigRecoveryHint(): string {
   return [
-    `Run "${formatCliCommand("openclaw doctor --fix")}" to repair, then retry.`,
-    "If startup is still blocked, inspect the adjacent .bak backup before restoring it manually.",
+    `Run "${formatCliCommand("openclaw doctor --fix")}" for supported config repairs; it cannot repair JSON/JSON5 syntax errors.`,
+    "For a syntax error, correct the file or restore an intact adjacent .last-good or .bak copy before retrying.",
   ].join("\n");
 }
 

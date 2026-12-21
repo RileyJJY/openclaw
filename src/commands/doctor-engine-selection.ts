@@ -69,7 +69,7 @@ export function reportDoctorUnresolvedEngine(
   const message = recoveryFailed
     ? "unknown: config could not be parsed or repaired; fix config, then rerun"
     : unparseable
-      ? "unknown: config could not be parsed; fix config (or run `openclaw doctor --fix`), then rerun"
+      ? "unknown: config could not be parsed; run `openclaw config validate`, fix or restore the config, then rerun"
       : "unknown: database target could not be resolved; fix database settings or credentials, then rerun";
   const sections = ["Shared state", "Agent state", "Sessions", "Credentials", "Cron"];
   const details = sanitizeDoctorNote(
