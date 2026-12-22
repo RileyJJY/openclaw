@@ -256,7 +256,9 @@ export async function previewUpdateCommand(params: {
       ? "Restart the running Gateway only if plugins change"
       : target.previewFrontend || firstRelease || gitRelease
         ? "Restart the Gateway to activate the prepared release (without a Gateway service, at its next start)"
-        : "Restart gateway service and run doctor checks";
+        : process.platform === "linux" && preflight.service?.serviceUpdateVerdict?.kind === "absent"
+          ? "Skip local Gateway restart (no Gateway service or listener is running) and run doctor checks"
+          : "Restart gateway service and run doctor checks";
     actions.push(
       prepared.shouldRestart ? restartAction : "Skip restart (because --no-restart is set)",
     );

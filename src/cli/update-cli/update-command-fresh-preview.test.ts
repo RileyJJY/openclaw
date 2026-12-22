@@ -120,6 +120,37 @@ describe("update command admission with fresh state", () => {
     expect(fs.existsSync(resolvePrefix())).toBe(false);
   });
 
+  it.runIf(process.platform === "linux")(
+    "previews a node-only package update without promising an absent Gateway restart",
+    async () => {
+      vi.spyOn(defaultRuntime, "log").mockImplementation(() => undefined);
+
+      await invokeUpdateCli({ tag: "2026.9.4", yes: true, json: true, dryRun: true });
+
+      expectJson({
+        restart: true,
+        actions: expect.arrayContaining([
+          "Skip local Gateway restart (no Gateway service or listener is running) and run doctor checks",
+        ]),
+      });
+
+      vi.mocked(defaultRuntime.writeJson).mockClear();
+      vi.mocked(defaultRuntime.log).mockClear();
+
+      await invokeUpdateCli({ tag: "2026.9.4", yes: true, dryRun: true });
+
+      expect(vi.mocked(defaultRuntime.log).mock.calls.flat().join("\n")).toContain(
+        "Skip local Gateway restart (no Gateway service or listener is running) and run doctor checks",
+      );
+
+      vi.mocked(defaultRuntime.log).mockClear();
+      await invokeUpdateCli({ tag: "2026.9.4", yes: true, restart: false, dryRun: true });
+      expect(vi.mocked(defaultRuntime.log).mock.calls.flat().join("\n")).toContain(
+        "Skip restart (because --no-restart is set)",
+      );
+    },
+  );
+
   it("previews an older stable without runtime state despite an inherited run", async () => {
     vi.stubEnv("OPENCLAW_UPDATE_RUN_ID", inheritedRunIds[0]);
     await updateCommand({ tag: "2026.9.2", dryRun: true, json: true, restart: false });
