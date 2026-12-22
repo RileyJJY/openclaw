@@ -5,6 +5,7 @@ import { quoteCliArg } from "../cli/quote-cli-arg.js";
 import { resolveStateDir } from "../config/paths.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { HealthFinding } from "../flows/health-checks.js";
+import { decodeClientNativeTokenRole } from "../infra/client-credential-operations.js";
 import { loadDeviceAuthTokens } from "../infra/device-auth-store.js";
 import { loadDeviceIdentityIfPresentAsync } from "../infra/device-identity-async.js";
 import type { DeviceIdentity } from "../infra/device-identity-store.js";
@@ -300,7 +301,7 @@ async function collectLocalDeviceAuthFindings(
   const findings: HealthFinding[] = [];
   const approvedRoles = new Set(listApprovedPairedDeviceRoles(paired));
   for (const entry of localTokens) {
-    const role = entry.role.trim();
+    const role = decodeClientNativeTokenRole(entry.role).trim();
     if (!role) {
       continue;
     }

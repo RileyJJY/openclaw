@@ -47,6 +47,10 @@ function decodeRole(stored: string): { role: string; gateway: string | null } {
   return { role: stored, gateway: null };
 }
 
+export function decodeClientNativeTokenRole(stored: string): string {
+  return decodeRole(stored).role;
+}
+
 function clearClientNativeTokens(
   database: DatabaseSync,
   deviceId: string,

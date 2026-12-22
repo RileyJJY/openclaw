@@ -13,6 +13,7 @@ import {
   publicKeyRawBase64UrlFromPem,
 } from "../infra/device-identity.js";
 import { approveDevicePairing } from "../infra/device-pairing-approval.js";
+import { runClientCredentialOperation } from "../infra/client-credential-store.js";
 import { revokeDeviceToken, rotateDeviceToken } from "../infra/device-pairing-tokens.js";
 import type { DeviceAuthTokenSummary } from "../infra/device-pairing-tokens.js";
 import {
@@ -349,6 +350,45 @@ describe("collectDevicePairingHealthFindings", () => {
       expect(message).toContain("role is no longer approved");
       expect(message).toContain("remove the stale cached node auth entry");
       expect(message).not.toContain("--role node");
+    });
+  });
+
+  it("matches active local auth when the cached role is stored in the v2 key format", async () => {
+    await withApprovedOperatorPairing(async ({ identity }) => {
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1_000);
+      try {
+        await seedDeviceAuthToken({
+          deviceId: identity.deviceId,
+          role: "operator",
+          token: "local-operator-token",
+          scopes: ["operator.read"],
+        });
+      } finally {
+        now.mockRestore();
+      }
+
+      expect(
+        runClientCredentialOperation(process.env, {
+          kind: "native.token.claim",
+          device_id: identity.deviceId,
+          role: "operator",
+          gateway: "local",
+        }),
+      ).toEqual({ kind: "changed", changed: true });
+
+      await seedDeviceAuthToken({
+        deviceId: identity.deviceId,
+        role: "node",
+        token: "unapproved-node-token",
+        scopes: [],
+      });
+      const findings = await collect("local");
+      expect(findings).toEqual([
+        expect.objectContaining({
+          requirement: "local-role-no-longer-approved",
+          target: `${identity.deviceId}:node`,
+        }),
+      ]);
     });
   });
 
