@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "focused",
+  "head": "48b8703a4fa72f8b8e31d8b2ddb4703f2b690bb9",
+  "base": "902de7fd0ef2a322d75b76461952b003ccc05ee3",
+  "tests": [
+    "src/commands/doctor-device-pairing.test.ts"
+  ],
+  "proofSha256": "434620720c9c8dd8612ac40cd0163c1e547cee33862de9016fa9eeaec33c7bdf"
+}
