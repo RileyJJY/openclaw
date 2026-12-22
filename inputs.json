@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "focused",
+  "head": "18efb38266f4851ea6fe807d1919da3248dc764c",
+  "base": "f7290e8c48b8c6abbeac4f28b3005f760d55efca",
+  "tests": [
+    "src/cli/update-cli/update-command-fresh-preview.test.ts"
+  ],
+  "proofSha256": "22e7f68abc0987d4bb5b1bf01f2901b5ab46579762392276b23064037880eff8"
+}
