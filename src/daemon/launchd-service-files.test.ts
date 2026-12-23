@@ -134,6 +134,32 @@ it("routes a node-only LaunchAgent install to its package installer", async () =
   await expect(isNodeOnlyUpdateInstallation(env)).resolves.toBe(false);
 });
 
+it.each([
+  [
+    "an explicit node-host update setting",
+    { nodeHost: { autoUpdate: { enabled: false } } },
+    true,
+  ],
+  [
+    "a local Gateway mode",
+    { gateway: { mode: "local" }, nodeHost: { autoUpdate: { enabled: false } } },
+    false,
+  ],
+  ["no explicit node-host update setting", {}, false],
+] as const)(
+  "classifies a foreground node-only install with %s",
+  async (_name, config, expected) => {
+    mockProcessPlatform("darwin");
+    const { env } = fixture("foreground-node", {}, true);
+    await writeFile(
+      path.join(env.OPENCLAW_STATE_DIR, "openclaw.json"),
+      JSON.stringify(config),
+      0o600,
+    );
+    await expect(isNodeOnlyUpdateInstallation(env)).resolves.toBe(expected);
+  },
+);
+
 describe("LaunchAgent plist", () => {
   beforeEach(mockPlutil);
   it("limits each plist conversion to the remaining service budget", async () => {
