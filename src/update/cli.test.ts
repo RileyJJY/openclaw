@@ -8,6 +8,8 @@ import * as terminal from "../cli/terminal-interactivity.js";
 import type * as UpdateCliShared from "../cli/update-cli/shared.js";
 import * as prompts from "../commands/configure.shared.js";
 import type * as ConfigMutate from "../config/mutate.js";
+import * as nodeService from "../daemon/node-service.js";
+import * as gatewayService from "../daemon/service.js";
 import { GatewayCredentialsRequiredError } from "../gateway/call-device-auth.js";
 import type { CallGatewayOptions } from "../gateway/call-options.js";
 import * as openclawRoot from "../infra/openclaw-root.js";
@@ -18,6 +20,7 @@ import { runCommandWithTimeout } from "../process/exec.js";
 import { defaultRuntime } from "../runtime.js";
 import * as stateDatabaseCache from "../state/openclaw-state-db-cache.js";
 import { createTempHomeEnv, type TempHomeEnv } from "../test-utils/temp-home.js";
+import { mockProcessPlatform } from "../test-utils/vitest-spies.js";
 import { splitShellArgs } from "../utils/shell-argv.js";
 import { VERSION } from "../version.js";
 import { markForwarding } from "./attach-launcher.js";
@@ -994,6 +997,39 @@ it("keeps a global package inside a Git prefix on the package update path", asyn
     packageRoot: await fs.realpath(pkg),
   });
 });
+
+it.each([
+  [
+    "an explicit node-host update setting",
+    { nodeHost: { autoUpdate: { enabled: false } } },
+    true,
+  ],
+  [
+    "a local Gateway mode",
+    { gateway: { mode: "local" }, nodeHost: { autoUpdate: { enabled: false } } },
+    false,
+  ],
+  ["no explicit node-host update setting", {}, false],
+] as const)(
+  "classifies a foreground node-only install with %s",
+  async (_name, config, expected) => {
+    mockProcessPlatform("darwin");
+    const absentService = {
+      hasInstalledDefinition: vi.fn(async () => false),
+    } as unknown as ReturnType<typeof gatewayService.resolveGatewayService>;
+    vi.spyOn(gatewayService, "resolveGatewayService").mockReturnValue(absentService);
+    vi.spyOn(nodeService, "resolveNodeService").mockReturnValue(absentService);
+    const env = {
+      HOME: home.home,
+      OPENCLAW_STATE_DIR: path.join(home.home, ".openclaw"),
+    };
+    await fs.writeFile(
+      path.join(env.OPENCLAW_STATE_DIR, "openclaw.json"),
+      JSON.stringify(config),
+    );
+    await expect(installationIdentity.isNodeOnlyUpdateInstallation(env)).resolves.toBe(expected);
+  },
+);
 
 it("refuses --no-restart from another checkout before preparation or creating a trial", async () => {
   const installed = path.join(home.home, "installation-a");

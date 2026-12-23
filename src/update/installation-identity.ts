@@ -4,6 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { UpdateRunParams } from "../../packages/gateway-protocol/src/index.js";
 import { formatCliCommand } from "../cli/command-format.js";
+import { createConfigIO } from "../config/io.js";
 import { resolveStateDir } from "../config/paths.js";
 import { resolveNodeService } from "../daemon/node-service.js";
 import { mergeGatewayServiceEnv } from "../daemon/service-env-merge.js";
@@ -129,12 +130,29 @@ export async function isNodeOnlyUpdateInstallation(
   ) {
     return false;
   }
-  if (
+  const hasNodeService =
     (await resolveNodeService()
       .hasInstalledDefinition?.({ env })
-      .catch(ignoreNonCleanupCommandError)) !== true
-  ) {
-    return false;
+      .catch(ignoreNonCleanupCommandError)) === true;
+  if (!hasNodeService) {
+    // Keep Windows' service-backed classification unchanged. On other hosts,
+    // nodeHost.autoUpdate is an explicit node-host signal when no Gateway mode
+    // or local Gateway service is configured.
+    if (process.platform === "win32") {
+      return false;
+    }
+    try {
+      const config = createConfigIO({
+        env,
+        pluginValidation: "skip",
+        shellEnvFallback: "defer",
+      }).loadConfig({ skipPluginValidation: true });
+      if (config.gateway?.mode !== undefined || config.nodeHost?.autoUpdate?.enabled === undefined) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
   }
   return (
     (await readActiveGatewayLockIdentity({ env, requireInspection: true, timeoutMs: 10_000 })
