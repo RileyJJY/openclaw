@@ -7,5 +7,5 @@
   "tests": [
     "src/agents/prepared-model-runtime.sources.test.ts"
   ],
-  "proofSha256": "f57902ed91e5bbf7820f15a20a65f6b33b1c7e9fdbd70337a22116b9f861dd28"
+  "proofSha256": "e061a127778647c692ce423410389d3c8bd1d2fb1c77afeaebb27db44f79b9e5"
 }

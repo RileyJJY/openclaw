@@ -99,6 +99,12 @@ assert.equal(execute("git", ["--git-dir", gitRepo, "rev-parse", "refs/remotes/ca
 execute("git", ["--git-dir", gitRepo, "worktree", "add", "--detach", mainTree, MAIN_SHA]);
 execute("git", ["--git-dir", gitRepo, "worktree", "add", "--detach", candidateTree, CANDIDATE_SHA]);
 
+const mainPackage = JSON.parse(await (await import("node:fs/promises")).readFile(path.join(mainTree, "package.json"), "utf8"));
+const configWriterVersion = mainPackage.version;
+if (typeof configWriterVersion !== "string" || !configWriterVersion) {
+  throw new Error("Pinned main package.json has no usable version for the config fixture");
+}
+
 for (const tree of [mainTree, candidateTree]) {
   execute("pnpm", ["install", "--frozen-lockfile", "--prefer-offline", "--store-dir", storePath], {
     cwd: tree,
@@ -162,7 +168,7 @@ function callGateway(repoRoot, env, port, method) {
   });
 }
 
-function createConfig(tempRoot, port) {
+function createConfig(tempRoot, port, configWriterVersion) {
   const ids = ["default", ...Array.from({ length: TARGET_AGENTS - 1 }, (_, index) => "fleet-" + String(index).padStart(3, "0"))];
   const entries = Object.fromEntries(ids.map((id) => [id, {
     workspace: path.join(tempRoot, "workspace", id),
@@ -179,7 +185,7 @@ function createConfig(tempRoot, port) {
       allow: [],
       entries: { "benchmark-padding": { enabled: false, config: { payload: "" } } },
     },
-    meta: { lastTouchedVersion: "2026.12.26-bench-initial" },
+    meta: { lastTouchedVersion: configWriterVersion },
   };
   const emptyBytes = Buffer.byteLength(JSON.stringify(config, null, 2));
   if (emptyBytes >= TARGET_CONFIG_BYTES) {
@@ -427,7 +433,7 @@ async function measureOne(version, condition, mode, profile, pairIndex) {
   const configPath = path.join(tempRoot, "openclaw.json");
   const port = await reservePort();
   const inspectorPort = await reservePort();
-  const fixture = createConfig(tempRoot, port);
+  const fixture = createConfig(tempRoot, port, configWriterVersion);
   const env = {
     PATH: safeEnv.PATH,
     HOME: path.join(tempRoot, "home"),
@@ -525,7 +531,14 @@ async function measureOne(version, condition, mode, profile, pairIndex) {
       returnByValue: true,
     });
     const nextConfig = structuredClone(fixture.config);
-    nextConfig.meta.lastTouchedVersion = "2026.12.26-bench-reload-" + String(pairIndex);
+    const padding = nextConfig.plugins.entries["benchmark-padding"].config.payload;
+    if (typeof padding !== "string" || padding.length < 2) {
+      throw new Error("Benchmark padding fixture is too small for a one-byte reload change");
+    }
+    nextConfig.plugins.entries["benchmark-padding"].config.payload = (padding[0] === "x" ? "y" : "x") + padding.slice(1);
+    if (Buffer.byteLength(JSON.stringify(nextConfig, null, 2) + "\n") !== fixture.configBytes) {
+      throw new Error("Benchmark config reload changed the serialized byte count");
+    }
     tracker.phase = "reload";
     const handoffStarted = performance.now();
     await writeConfig(configPath, nextConfig);
