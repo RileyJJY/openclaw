@@ -1,0 +1,783 @@
+#!/usr/bin/env bash
+set -euo pipefail
+test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}"
+test ! -e /var/run/docker.sock
+mkdir -p /work
+cat > /work/vincent-benchmark.mjs <<'VINCENT_BENCHMARK_MJS'
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const MAIN_SHA = "de420107c6724e63349c4b5ef8a23814bb34bfe8";
+const CANDIDATE_SHA = "5737ad06b09a902067dac4b6b011b103314d77c6";
+const VALIDATION_BASE_SHA = "6d317a3074340f6091e42810010e251d055be8c2";
+const CANDIDATE_REF = "sunlit/fix/issue-195819";
+const TARGET_AGENTS = 470;
+const TARGET_CONFIG_BYTES = 300 * 1024;
+const side = process.env.PROOF_SIDE;
+const inputPath = "/inputs.json";
+const input = JSON.parse(await (await import("node:fs/promises")).readFile(inputPath, "utf8"));
+
+if (!["base", "candidate"].includes(side)) {
+  throw new Error("PROOF_SIDE must be base or candidate");
+}
+if (input.head !== CANDIDATE_SHA || input.base !== VALIDATION_BASE_SHA) {
+  throw new Error("Public plan does not match the pinned PR head and validation base");
+}
+if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || process.env.SSH_AUTH_SOCK) {
+  throw new Error("The proof container unexpectedly received a credential-bearing environment");
+}
+
+const accountRepo = input.repository;
+if (typeof accountRepo !== "string" || !/^[A-Za-z0-9_.-]+\/openclaw$/u.test(accountRepo)) {
+  throw new Error("Unexpected public candidate repository in the validation manifest");
+}
+const upstreamUrl = "https://github.com/openclaw/openclaw.git";
+const candidateUrl = "https://github.com/" + accountRepo + ".git";
+const workRoot = "/work/vincent-config-fingerprint";
+const gitRepo = path.join(workRoot, "objects.git");
+const mainTree = path.join(workRoot, "main");
+const candidateTree = path.join(workRoot, "candidate");
+const storePath = "/work/store";
+const seededStateRoots = new Set();
+
+await mkdir(workRoot, { recursive: true });
+await mkdir(storePath, { recursive: true });
+await mkdir("/work/home", { recursive: true });
+
+const safeEnv = {
+  PATH: process.env.PATH || "/work/bin:/usr/local/bin:/usr/bin:/bin",
+  HOME: "/work/home",
+  CI: "true",
+  GIT_TERMINAL_PROMPT: "0",
+};
+
+function execute(command, args, options = {}) {
+  const result = spawnSync(command, args, {
+    cwd: options.cwd,
+    env: options.env || safeEnv,
+    encoding: "utf8",
+    timeout: options.timeoutMs || 120_000,
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: options.stdio,
+  });
+  if (result.status !== 0) {
+    const details = String(result.stderr || result.stdout || result.error?.message || "unknown error");
+    throw new Error(command + " failed with status " + result.status + ": " + details.slice(-4000));
+  }
+  return String(result.stdout || "").trim();
+}
+
+function git(args, cwd) {
+  return execute("git", args, { cwd, timeoutMs: 180_000 });
+}
+
+function remoteHead(url, ref) {
+  const output = execute("git", ["ls-remote", "--heads", url, ref], { timeoutMs: 60_000 });
+  return output.split(/\s+/u)[0] || "";
+}
+
+if (remoteHead(candidateUrl, CANDIDATE_REF) !== CANDIDATE_SHA) {
+  throw new Error("The public PR head ref moved after the comparison SHA was pinned");
+}
+
+execute("git", ["init", "--bare", "-q", gitRepo]);
+execute("git", [
+  "--git-dir", gitRepo, "fetch", "--no-tags", "--depth=64", "--filter=blob:none",
+  upstreamUrl, MAIN_SHA,
+]);
+execute("git", ["--git-dir", gitRepo, "update-ref", "refs/remotes/upstream/pinned-main", "FETCH_HEAD"]);
+execute("git", [
+  "--git-dir", gitRepo, "fetch", "--no-tags", "--depth=64", "--filter=blob:none",
+  candidateUrl, "refs/heads/" + CANDIDATE_REF + ":refs/remotes/candidate/pr",
+]);
+assert.equal(execute("git", ["--git-dir", gitRepo, "rev-parse", "refs/remotes/upstream/pinned-main"]), MAIN_SHA);
+assert.equal(execute("git", ["--git-dir", gitRepo, "rev-parse", "refs/remotes/candidate/pr"]), CANDIDATE_SHA);
+execute("git", ["--git-dir", gitRepo, "worktree", "add", "--detach", mainTree, MAIN_SHA]);
+execute("git", ["--git-dir", gitRepo, "worktree", "add", "--detach", candidateTree, CANDIDATE_SHA]);
+
+const mainPackage = JSON.parse(await (await import("node:fs/promises")).readFile(path.join(mainTree, "package.json"), "utf8"));
+const configWriterVersion = mainPackage.version;
+if (typeof configWriterVersion !== "string" || !configWriterVersion) {
+  throw new Error("Pinned main package.json has no usable version for the config fixture");
+}
+
+for (const tree of [mainTree, candidateTree]) {
+  execute("pnpm", ["install", "--frozen-lockfile", "--prefer-offline", "--store-dir", storePath], {
+    cwd: tree,
+    timeoutMs: 1_200_000,
+    stdio: "ignore",
+  });
+}
+
+function reservePort() {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        reject(new Error("Could not reserve a loopback port"));
+        return;
+      }
+      const port = address.port;
+      server.close((error) => (error ? reject(error) : resolve(port)));
+    });
+  });
+}
+
+function startProcess(command, args, cwd, env, timeoutMs = 120_000) {
+  const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+  child.stdout.on("data", (chunk) => {
+    stdout = (stdout + chunk.toString()).slice(-300_000);
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr = (stderr + chunk.toString()).slice(-300_000);
+  });
+  const done = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
+  return { child, done };
+}
+
+function callGateway(repoRoot, env, port, method) {
+  const args = [
+    "--import", "tsx", "src/entry.ts", "gateway", "call", method,
+    "--port", String(port), "--json",
+  ];
+  const { child, done } = startProcess(process.execPath, args, repoRoot, env, 90_000);
+  return done.then(({ code, stderr, stdout }) => {
+    if (code !== 0) {
+      throw new Error(method + " failed with status " + code + ": " + (stderr || stdout).slice(-3000));
+    }
+    const response = JSON.parse(stdout);
+    if (response.ok === false) {
+      throw new Error(method + " returned an error: " + JSON.stringify(response.error));
+    }
+    return response;
+  });
+}
+
+function createConfig(tempRoot, port, configWriterVersion) {
+  const ids = ["default", ...Array.from({ length: TARGET_AGENTS - 1 }, (_, index) => "fleet-" + String(index).padStart(3, "0"))];
+  const entries = Object.fromEntries(ids.map((id) => [id, {
+    workspace: path.join(tempRoot, "workspace", id),
+  }]));
+  const config = {
+    gateway: { mode: "local", bind: "loopback", port, auth: { mode: "none" } },
+    agents: {
+      ownership: "explicit",
+      defaults: { workspace: path.join(tempRoot, "workspace") },
+      entries,
+    },
+    plugins: {
+      enabled: false,
+      allow: [],
+      entries: { "benchmark-padding": { enabled: false, config: { payload: "" } } },
+    },
+    meta: { lastTouchedVersion: configWriterVersion },
+  };
+  const emptyBytes = Buffer.byteLength(JSON.stringify(config, null, 2));
+  if (emptyBytes >= TARGET_CONFIG_BYTES) {
+    throw new Error("The agent fixture alone exceeds the 300 KB target");
+  }
+  config.plugins.entries["benchmark-padding"].config.payload = "x".repeat(TARGET_CONFIG_BYTES - emptyBytes);
+  const serialized = JSON.stringify(config, null, 2) + "\n";
+  return { config, ids, configBytes: Buffer.byteLength(serialized), serialized };
+}
+
+async function prepareAgentDatabaseState(repoRoot, version, ids) {
+  const stateRoot = path.join(workRoot, version, "state");
+  if (seededStateRoots.has(version)) return stateRoot;
+  await mkdir(stateRoot, { recursive: true });
+  const home = path.join(workRoot, version, "home");
+  await mkdir(home, { recursive: true });
+  const moduleUrl = pathToFileURL(path.join(repoRoot, "src/state/openclaw-agent-db.ts")).href;
+  const seed = [
+    'const { openOpenClawAgentDatabase, closeOpenClawAgentDatabaseByPath } = await import(' + JSON.stringify(moduleUrl) + ');',
+    'const ids = ' + JSON.stringify(ids) + ';',
+    'for (const agentId of ids) {',
+    '  const database = openOpenClawAgentDatabase({ agentId, env: process.env });',
+    '  if (!closeOpenClawAgentDatabaseByPath(database.path, agentId)) throw new Error("Could not clean-close seeded agent database: " + agentId);',
+    '}',
+    'console.log("SEEDED_CLEAN_AGENT_DATABASES " + ids.length);',
+  ].join("\n");
+  const output = execute(process.execPath, ["--import", "tsx", "--input-type=module", "-e", seed], {
+    cwd: repoRoot,
+    env: {
+      ...safeEnv,
+      HOME: home,
+      OPENCLAW_HOME: home,
+      OPENCLAW_STATE_DIR: stateRoot,
+    },
+    timeoutMs: 1_200_000,
+  });
+  if (!output.includes("SEEDED_CLEAN_AGENT_DATABASES " + ids.length)) {
+    throw new Error("OpenClaw did not confirm clean-close preparation for every agent database");
+  }
+  seededStateRoots.add(version);
+  return stateRoot;
+}
+
+function expectedRows(tempRoot, ids) {
+  return ids.map((id) => ({
+    id,
+    workspace: path.join(tempRoot, "workspace", id),
+    model: null,
+  })).sort((left, right) => left.id.localeCompare(right.id));
+}
+
+function projectRows(response) {
+  if (!Array.isArray(response.agents)) {
+    throw new Error("agents.list did not return an agents array");
+  }
+  return response.agents.map((agent) => ({
+    id: agent.id,
+    workspace: agent.workspace,
+    model: agent.model?.primary ?? null,
+  })).sort((left, right) => String(left.id).localeCompare(String(right.id)));
+}
+
+function assertFleet(response, expected, label) {
+  const rows = projectRows(response);
+  assert.equal(rows.length, TARGET_AGENTS, label + " returned the wrong agent count");
+  assert.equal(new Set(rows.map((row) => row.id)).size, TARGET_AGENTS, label + " has duplicate IDs");
+  assert.equal(new Set(rows.map((row) => row.workspace)).size, TARGET_AGENTS, label + " has duplicate workspaces");
+  assert.deepEqual(rows, expected, label + " changed IDs, workspaces, or model selections");
+  return rows;
+}
+
+async function writeConfig(configPath, config) {
+  const nextPath = configPath + ".next";
+  await writeFile(nextPath, JSON.stringify(config, null, 2) + "\n");
+  await rename(nextPath, configPath);
+}
+
+async function waitForHealth(gateway, repoRoot, env, port) {
+  const deadline = Date.now() + 360_000;
+  let last = null;
+  while (Date.now() < deadline) {
+    if (gateway.exitCode !== null) {
+      throw new Error("Gateway exited before ready: " + gateway.logs.slice(-3000));
+    }
+    try {
+      const health = await callGateway(repoRoot, env, port, "health");
+      last = {
+        coreReady: health.coreReady,
+        modelRuntimeDegraded: health.modelRuntime?.degraded,
+        agentCount: Array.isArray(health.agents) ? health.agents.length : null,
+      };
+      if (health.coreReady === true && health.modelRuntime?.degraded === false) {
+        return health;
+      }
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      continue;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error("Gateway health timed out: " + JSON.stringify(last) + " " + gateway.logs.slice(-3000));
+}
+
+async function connectInspector(port, tracker) {
+  const deadline = Date.now() + 15_000;
+  let url;
+  while (Date.now() < deadline && !url) {
+    try {
+      const response = await fetch("http://127.0.0.1:" + port + "/json/list");
+      if (response.ok) {
+        const targets = await response.json();
+        url = targets[0]?.webSocketDebuggerUrl;
+      }
+    } catch {
+      // The loopback inspector may still be opening.
+    }
+    if (!url) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (!url) throw new Error("Gateway inspector endpoint did not become ready");
+
+  const socket = new WebSocket(url);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener("open", resolve, { once: true });
+    socket.addEventListener("error", () => reject(new Error("Gateway inspector websocket failed")), { once: true });
+  });
+  let nextId = 1;
+  const pending = new Map();
+  let pauseQueue = Promise.resolve();
+
+  const command = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("Inspector command timed out: " + method));
+    }, 30_000);
+    pending.set(id, { resolve, reject, timer });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+
+  socket.addEventListener("message", (event) => {
+    const message = JSON.parse(String(event.data));
+    if (message.id !== undefined) {
+      const waiter = pending.get(message.id);
+      if (!waiter) return;
+      clearTimeout(waiter.timer);
+      pending.delete(message.id);
+      if (message.error) waiter.reject(new Error(message.error.message || "Inspector command failed"));
+      else waiter.resolve(message.result);
+      return;
+    }
+    if (message.method === "Debugger.paused") {
+      pauseQueue = pauseQueue
+        .then(() => handlePaused(message.params))
+        .catch((error) => {
+          tracker.errors.push(String(error?.stack || error));
+          return command("Debugger.resume").catch(() => undefined);
+        });
+    }
+  });
+
+  async function evaluateFrame(frame, expression) {
+    const result = await command("Debugger.evaluateOnCallFrame", {
+      callFrameId: frame.callFrameId,
+      expression,
+      returnByValue: true,
+      silent: false,
+    });
+    if (result.exceptionDetails) {
+      throw new Error("Debugger evaluation failed for " + expression + ": " + (result.exceptionDetails.text || "exception"));
+    }
+    return result.result?.value;
+  }
+
+  async function handlePaused(params) {
+    const frames = params.callFrames || [];
+    const top = frames[0];
+    const purpose = tracker.breakpointPurpose.get(params.hitBreakpoints?.[0]);
+    if (purpose === "match" || top?.functionName === "preparedModelRuntimeConfigsMatch") {
+      const frame = frames.find((item) => item.functionName === "preparedModelRuntimeConfigsMatch") || top;
+      if (["reload", "agents-list"].includes(tracker.phase)) {
+        const differs = await evaluateFrame(frame, "left !== right");
+        const publishedRight = await evaluateFrame(frame, "right === getRuntimeConfigSnapshot()");
+        if (differs && publishedRight) {
+          const oldId = await evaluateFrame(frame, "globalThis.__openclawBenchmarkObjectId(left)");
+          const newId = await evaluateFrame(frame, "globalThis.__openclawBenchmarkObjectId(right)");
+          const record = tracker.objects.get(oldId) || { objectId: oldId, newConfigIds: new Set(), ownerComparisons: 0, hashCalls: 0, cacheHits: 0, serializations: 0, phases: {} };
+          record.ownerComparisons += 1;
+          record.newConfigIds.add(newId);
+          tracker.objects.set(oldId, record);
+          if (!tracker.ownerCallerFrame) {
+            tracker.ownerCallerFrame = frames.slice(0, 12).map((item) => ({
+              function: item.functionName,
+              url: item.url,
+              line: item.location?.lineNumber,
+            }));
+          }
+        }
+      }
+    } else if (purpose === "hash" || top?.functionName === "hashRuntimeConfigValue") {
+      const frame = frames.find((item) => item.functionName === "hashRuntimeConfigValue") || top;
+      const isRuntimeConfig = await evaluateFrame(frame, "value !== null && typeof value === 'object' && value.agents !== null && typeof value.agents === 'object' && value.gateway !== undefined");
+      const objectId = await evaluateFrame(frame, "globalThis.__openclawBenchmarkObjectId(value)");
+      const cacheHit = await evaluateFrame(frame, "immutableConfigHashes.get(value) !== undefined");
+      if (tracker.phase === "calibration") {
+        tracker.calibrationCalls += 1;
+        if (!cacheHit) tracker.calibrationMisses += 1;
+      } else if (isRuntimeConfig && ["reload", "agents-list"].includes(tracker.phase)) {
+        const record = tracker.objects.get(objectId) || { objectId, newConfigIds: new Set(), ownerComparisons: 0, hashCalls: 0, cacheHits: 0, serializations: 0, phases: {} };
+        record.hashCalls += 1;
+        if (cacheHit) record.cacheHits += 1;
+        else record.serializations += 1;
+        record.phases[tracker.phase] = (record.phases[tracker.phase] || 0) + 1;
+        tracker.objects.set(objectId, record);
+        if (!tracker.serializationCallerFrame && !cacheHit) {
+          tracker.serializationCallerFrame = frames.slice(0, 12).map((item) => ({
+            function: item.functionName,
+            url: item.url,
+            line: item.location?.lineNumber,
+          }));
+        }
+      }
+    } else if (purpose === "advance" || top?.functionName === "advancePreparedModelRuntimeOwnerConfig") {
+      const frame = frames.find((item) => item.functionName === "advancePreparedModelRuntimeOwnerConfig") || top;
+      if (tracker.phase === "reload") {
+        const changesToPublished = await evaluateFrame(frame, "owner.input.config !== config && config === getRuntimeConfigSnapshot()");
+        if (changesToPublished) tracker.ownerAdvancesDuringReload += 1;
+      }
+    }
+    await command("Debugger.resume");
+  }
+
+  return {
+    command,
+    async installBenchmarkBreakpoints(repoRoot) {
+      await command("Runtime.enable");
+      await command("Debugger.enable");
+      await command("Runtime.evaluate", {
+        expression: "globalThis.__openclawBenchmarkIds = new WeakMap(); globalThis.__openclawBenchmarkNextId = 0; globalThis.__openclawBenchmarkObjectId = (value) => { let id = globalThis.__openclawBenchmarkIds.get(value); if (id === undefined) { id = ++globalThis.__openclawBenchmarkNextId; globalThis.__openclawBenchmarkIds.set(value, id); } return id; }; true",
+        returnByValue: true,
+      });
+      const targets = [
+        ["src/agents/prepared-model-runtime.owner.ts", "preparedModelRuntimeConfigsMatch", "match"],
+        ["src/agents/prepared-model-runtime.owner.ts", "advancePreparedModelRuntimeOwnerConfig", "advance"],
+        ["src/config/runtime-snapshot-value-fact.ts", "hashRuntimeConfigValue", "hash"],
+      ];
+      for (const [relative, exportName, purpose] of targets) {
+        const moduleUrl = pathToFileURL(path.join(repoRoot, relative)).href;
+        const evaluated = await command("Runtime.evaluate", {
+          expression: "import(" + JSON.stringify(moduleUrl) + ").then((module) => module[" + JSON.stringify(exportName) + "]) ",
+          awaitPromise: true,
+          returnByValue: false,
+        });
+        const objectId = evaluated.result?.objectId;
+        if (!objectId) throw new Error("Could not resolve inspector function " + exportName);
+        const breakpoint = await command("Debugger.setBreakpointOnFunctionCall", { objectId });
+        tracker.breakpointPurpose.set(breakpoint.breakpointId, purpose);
+      }
+    },
+    async close() {
+      await pauseQueue;
+      if (socket.readyState === WebSocket.OPEN) socket.close();
+    },
+  };
+}
+
+async function installEventLoopMonitor(inspector) {
+  const result = await inspector.command("Runtime.evaluate", {
+    expression: "globalThis.__openclawBenchmarkLoop && globalThis.__openclawBenchmarkLoop.metrics()",
+    returnByValue: true,
+  });
+  if (result.result?.value !== undefined) return;
+  throw new Error("Gateway loop-delay bootstrap was not loaded");
+}
+
+async function measureOne(version, condition, mode, profile, pairIndex) {
+  const repoRoot = version === "main" ? mainTree : candidateTree;
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "openclaw-vincent-proof-"));
+  const configPath = path.join(tempRoot, "openclaw.json");
+  const port = await reservePort();
+  const inspectorPort = await reservePort();
+  const fixture = createConfig(tempRoot, port, configWriterVersion);
+  const stateRoot = await prepareAgentDatabaseState(repoRoot, version, fixture.ids);
+  const env = {
+    PATH: safeEnv.PATH,
+    HOME: path.join(tempRoot, "home"),
+    TMPDIR: tempRoot,
+    OPENCLAW_HOME: path.join(tempRoot, "home"),
+    OPENCLAW_STATE_DIR: stateRoot,
+    OPENCLAW_CONFIG_PATH: configPath,
+  };
+  await mkdir(env.HOME, { recursive: true });
+  await writeFile(configPath, fixture.serialized);
+  const bootstrapPath = path.join(tempRoot, "bench-bootstrap.mjs");
+  await writeFile(bootstrapPath, [
+    'import { monitorEventLoopDelay } from "node:perf_hooks";',
+    'const delay = monitorEventLoopDelay({ resolution: 1 });',
+    'delay.enable();',
+    'globalThis.__openclawBenchmarkLoop = { reset() { delay.reset(); }, metrics() { return { p95Ms: delay.percentile(95) / 1e6, maxMs: delay.max / 1e6, meanMs: delay.mean / 1e6 }; } };',
+    '',
+  ].join("\n"));
+
+  let logs = "";
+  const gateway = spawn(process.execPath, [
+    "--inspect=127.0.0.1:" + inspectorPort,
+    "--import", "tsx",
+    "--import", bootstrapPath,
+    "src/entry.ts", "gateway", "run", "--allow-unconfigured", "--bind", "loopback", "--port", String(port), "--ws-log", "compact",
+  ], { cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"] });
+  gateway.logs = "";
+  for (const stream of [gateway.stdout, gateway.stderr]) {
+    stream.on("data", (chunk) => {
+      logs = (logs + chunk.toString()).slice(-300_000);
+      gateway.logs = logs;
+    });
+  }
+
+  let inspector;
+  const tracker = {
+    phase: "startup",
+    breakpointPurpose: new Map(),
+    errors: [],
+    objects: new Map(),
+    ownerAdvancesDuringReload: 0,
+    calibrationCalls: 0,
+    calibrationMisses: 0,
+    ownerCallerFrame: null,
+    serializationCallerFrame: null,
+  };
+  try {
+    const health = await waitForHealth(gateway, repoRoot, env, port);
+    assert.equal(health.coreReady, true);
+    assert.equal(health.modelRuntime?.degraded, false);
+    assert.equal(Array.isArray(health.agents) ? health.agents.length : null, TARGET_AGENTS);
+    inspector = await connectInspector(inspectorPort, tracker);
+    await installEventLoopMonitor(inspector);
+
+    const expected = expectedRows(tempRoot, fixture.ids);
+    const loadedConfigBytes = await inspector.command("Runtime.evaluate", {
+      expression: "(async () => Buffer.byteLength(JSON.stringify((await import(" + JSON.stringify(pathToFileURL(path.join(repoRoot, "src/config/runtime-snapshot.js")).href) + ")).getRuntimeConfigSnapshot())))()",
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const actualConfigBytes = loadedConfigBytes.result?.value;
+    if (!Number.isFinite(actualConfigBytes) || actualConfigBytes < TARGET_CONFIG_BYTES * 0.95) {
+      throw new Error("Loaded runtime config is smaller than the 300 KB workload target: " + actualConfigBytes);
+    }
+    if (condition === "warm") {
+      const before = await callGateway(repoRoot, env, port, "agents.list");
+      assertFleet(before, expected, version + " warmup");
+    }
+
+    if (mode === "count") {
+      await inspector.installBenchmarkBreakpoints(repoRoot);
+      tracker.phase = "calibration";
+      const configModule = pathToFileURL(path.join(repoRoot, "src/config/runtime-snapshot.js")).href;
+      const valueModule = pathToFileURL(path.join(repoRoot, "src/config/runtime-snapshot-value-fact.ts")).href;
+      await inspector.command("Runtime.evaluate", {
+        expression: "(async () => { const snapshot = await import(" + JSON.stringify(configModule) + "); const valueFact = await import(" + JSON.stringify(valueModule) + "); const calibration = structuredClone(snapshot.getRuntimeConfigSnapshot()); Object.freeze(calibration); return valueFact.hashRuntimeConfigValue(calibration); })()",
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      if (tracker.calibrationCalls !== 1 || tracker.calibrationMisses !== 1) {
+        throw new Error("Serialization counter calibration expected exactly one uncached helper call");
+      }
+    }
+
+    let profileStart = false;
+    if (profile) {
+      await inspector.command("Profiler.enable");
+      await inspector.command("Profiler.setSamplingInterval", { interval: 1000 });
+      await inspector.command("Profiler.start");
+      profileStart = true;
+    }
+
+    await inspector.command("Runtime.evaluate", {
+      expression: "globalThis.__openclawBenchmarkLoop.reset()",
+      returnByValue: true,
+    });
+    const nextConfig = structuredClone(fixture.config);
+    const padding = nextConfig.plugins.entries["benchmark-padding"].config.payload;
+    if (typeof padding !== "string" || padding.length < 2) {
+      throw new Error("Benchmark padding fixture is too small for a one-byte reload change");
+    }
+    nextConfig.plugins.entries["benchmark-padding"].config.payload = (padding[0] === "x" ? "y" : "x") + padding.slice(1);
+    if (Buffer.byteLength(JSON.stringify(nextConfig, null, 2) + "\n") !== fixture.configBytes) {
+      throw new Error("Benchmark config reload changed the serialized byte count");
+    }
+    tracker.phase = "reload";
+    const handoffStarted = performance.now();
+    await writeConfig(configPath, nextConfig);
+    const accepted = "config source revision 1 accepted (file)";
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline && !logs.includes(accepted)) {
+      if (gateway.exitCode !== null) {
+        throw new Error("Gateway exited during config reload: " + logs.slice(-3000));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    if (!logs.includes(accepted)) {
+      throw new Error("Timed out waiting for metadata-only config reload acceptance: " + logs.slice(-3000));
+    }
+
+    tracker.phase = "agents-list";
+    const listStarted = performance.now();
+    const response = await callGateway(repoRoot, env, port, "agents.list");
+    const agentsListDurationMs = performance.now() - listStarted;
+    const rows = assertFleet(response, expected, version + " after reload");
+    const handoffDurationMs = performance.now() - handoffStarted;
+    const loopResult = await inspector.command("Runtime.evaluate", {
+      expression: "globalThis.__openclawBenchmarkLoop.metrics()",
+      returnByValue: true,
+    });
+    const eventLoopDelay = loopResult.result?.value;
+    if (!eventLoopDelay || !Number.isFinite(eventLoopDelay.maxMs)) {
+      throw new Error("Gateway did not return event-loop delay metrics");
+    }
+
+    let profile = null;
+    if (profileStart) {
+      const stopped = await inspector.command("Profiler.stop");
+      profile = summarizeProfile(stopped.profile);
+    }
+    if (tracker.errors.length) {
+      throw new Error("Inspector counter failed: " + tracker.errors[0]);
+    }
+    await inspector.close();
+    inspector = undefined;
+
+    const objectCounts = [...tracker.objects.values()].map((record) => ({
+      objectId: record.objectId,
+      newConfigIds: [...record.newConfigIds].sort((left, right) => left - right),
+      ownerComparisons: record.ownerComparisons,
+      hashHelperCalls: record.hashCalls,
+      hashCacheHits: record.cacheHits,
+      actualSerializations: record.serializations,
+      phases: record.phases,
+    })).sort((left, right) => left.objectId - right.objectId);
+    const sample = {
+      version,
+      sha: version === "main" ? MAIN_SHA : CANDIDATE_SHA,
+      condition,
+      mode,
+      pairIndex,
+      agentCount: rows.length,
+      configBytes: fixture.configBytes,
+      loadedConfigBytes: actualConfigBytes,
+      handoffDurationMs: Math.round(handoffDurationMs * 100) / 100,
+      agentsListDurationMs: Math.round(agentsListDurationMs * 100) / 100,
+      eventLoopDelay: {
+        p95Ms: Math.round(eventLoopDelay.p95Ms * 100) / 100,
+        maxMs: Math.round(eventLoopDelay.maxMs * 100) / 100,
+        meanMs: Math.round(eventLoopDelay.meanMs * 100) / 100,
+      },
+      modelSelectionValues: [...new Set(rows.map((row) => row.model))],
+      countEvidence: mode === "count" ? {
+        calibrationCalls: tracker.calibrationCalls,
+        calibrationMisses: tracker.calibrationMisses,
+        ownerAdvancesDuringReload: tracker.ownerAdvancesDuringReload,
+        objectCounts,
+        ownerCallerFrame: tracker.ownerCallerFrame,
+        serializationCallerFrame: tracker.serializationCallerFrame,
+      } : null,
+      cpuProfile: profile,
+      host: { platform: os.platform(), arch: os.arch(), cpuCount: os.cpus().length, loadAvg: os.loadavg() },
+    };
+    console.log("VINCENT_BENCHMARK " + JSON.stringify(sample));
+    return sample;
+  } finally {
+    if (inspector) await inspector.close().catch(() => undefined);
+    if (gateway.exitCode === null) {
+      gateway.kill("SIGINT");
+      await Promise.race([
+        new Promise((resolve) => gateway.once("exit", resolve)),
+        new Promise((resolve) => setTimeout(resolve, 10_000)),
+      ]);
+      if (gateway.exitCode === null) gateway.kill("SIGKILL");
+    }
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+}
+
+function summarizeProfile(profile) {
+  const nodes = profile?.nodes || [];
+  const parents = new Map();
+  for (const node of nodes) {
+    for (const child of node.children || []) parents.set(child, node.id);
+  }
+  const targets = nodes.filter((node) => /stableConfigStringify/u.test(node.callFrame?.functionName || ""));
+  return targets.slice(0, 5).map((node) => {
+    const chain = [];
+    let current = node;
+    while (current) {
+      chain.push({
+        function: current.callFrame?.functionName,
+        url: current.callFrame?.url,
+        line: current.callFrame?.lineNumber,
+        hitCount: current.hitCount,
+      });
+      const parentId = parents.get(current.id);
+      current = parentId === undefined ? undefined : nodes.find((candidate) => candidate.id === parentId);
+    }
+    return chain.reverse();
+  });
+}
+
+function percentile(values, p) {
+  const ordered = [...values].sort((left, right) => left - right);
+  if (!ordered.length) return null;
+  return ordered[Math.max(0, Math.ceil(p * ordered.length) - 1)];
+}
+
+function summary(samples, field) {
+  const values = samples.map((sample) => field(sample));
+  return {
+    samples: values.map((value) => Math.round(value * 100) / 100),
+    median: Math.round(percentile(values, 0.5) * 100) / 100,
+    p95: Math.round(percentile(values, 0.95) * 100) / 100,
+    spread: Math.round((Math.max(...values) - Math.min(...values)) * 100) / 100,
+  };
+}
+
+function increasePercent(baseline, candidate) {
+  if (baseline === 0) return candidate === 0 ? 0 : null;
+  return Math.round(((candidate - baseline) / baseline) * 10000) / 100;
+}
+
+const timingSamples = [];
+for (const condition of ["cold", "warm"]) {
+  for (let pairIndex = 0; pairIndex < 5; pairIndex += 1) {
+    const mainFirst = (pairIndex + (side === "candidate" ? 1 : 0)) % 2 === 0;
+    const order = mainFirst ? ["main", "candidate"] : ["candidate", "main"];
+    for (const version of order) {
+      const sample = await measureOne(version, condition, "timing", pairIndex === 0, pairIndex);
+      timingSamples.push(sample);
+    }
+  }
+}
+
+const countSamples = [];
+for (const condition of ["cold", "warm"]) {
+  for (const version of ["main", "candidate"]) {
+    countSamples.push(await measureOne(version, condition, "count", false, 100 + countSamples.length));
+  }
+}
+
+const report = { mainSha: MAIN_SHA, candidateSha: CANDIDATE_SHA, validationBaseSha: VALIDATION_BASE_SHA, side, timingSamples, countSamples };
+let p95Regression = false;
+let serializationRegression = false;
+for (const condition of ["cold", "warm"]) {
+  const baselineSamples = timingSamples.filter((sample) => sample.condition === condition && sample.version === "main");
+  const candidateSamples = timingSamples.filter((sample) => sample.condition === condition && sample.version === "candidate");
+  for (const version of ["main", "candidate"]) {
+    const samples = timingSamples.filter((sample) => sample.condition === condition && sample.version === version);
+    report[condition + "." + version] = {
+      handoffDurationMs: summary(samples, (sample) => sample.handoffDurationMs),
+      agentsListDurationMs: summary(samples, (sample) => sample.agentsListDurationMs),
+      eventLoopP95Ms: summary(samples, (sample) => sample.eventLoopDelay.p95Ms),
+      eventLoopMaxMs: summary(samples, (sample) => sample.eventLoopDelay.maxMs),
+    };
+  }
+  const baseline = report[condition + ".main"];
+  const candidate = report[condition + ".candidate"];
+  const baselineCount = countSamples.find((sample) => sample.condition === condition && sample.version === "main");
+  const candidateCount = countSamples.find((sample) => sample.condition === condition && sample.version === "candidate");
+  const serializationCount = (sample) => sample.countEvidence.objectCounts.reduce((total, object) => total + object.actualSerializations, 0);
+  const baselineSerializations = serializationCount(baselineCount);
+  const candidateSerializations = serializationCount(candidateCount);
+  const increases = {
+    handoffP95Percent: increasePercent(baseline.handoffDurationMs.p95, candidate.handoffDurationMs.p95),
+    agentsListP95Percent: increasePercent(baseline.agentsListDurationMs.p95, candidate.agentsListDurationMs.p95),
+    eventLoopP95Percent: increasePercent(baseline.eventLoopP95Ms.p95, candidate.eventLoopP95Ms.p95),
+  };
+  report[condition + ".comparison"] = {
+    increases,
+    actualSerializationsPerConfigObject: { main: baselineSerializations, candidate: candidateSerializations },
+    repeatedSerializationObjects: {
+      main: baselineCount.countEvidence.objectCounts.filter((object) => object.actualSerializations > 1).length,
+      candidate: candidateCount.countEvidence.objectCounts.filter((object) => object.actualSerializations > 1).length,
+    },
+    correctnessPreserved: baselineSamples.every((sample) => sample.agentCount === TARGET_AGENTS)
+      && candidateSamples.every((sample) => sample.agentCount === TARGET_AGENTS),
+  };
+  if (Object.values(increases).some((value) => value === null || value >= 20)) p95Regression = true;
+  if (candidateSerializations > baselineSerializations) serializationRegression = true;
+}
+console.log("VINCENT_BENCHMARK_SUMMARY " + JSON.stringify(report));
+if (p95Regression) throw new Error("Candidate p95 increased by at least 20% (or the baseline was zero) for the 470-agent handoff");
+if (serializationRegression) throw new Error("Candidate performed more actual config serializations than main");
+
+await rm(workRoot, { recursive: true, force: true });
+
+VINCENT_BENCHMARK_MJS
+node --check /work/vincent-benchmark.mjs
+node /work/vincent-benchmark.mjs
