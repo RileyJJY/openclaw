@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const MAIN_SHA = "3dbb12ae02a879b77f51c46a543ceee4b2f02ced";
+const MAIN_SHA = "de420107c6724e63349c4b5ef8a23814bb34bfe8";
 const CANDIDATE_SHA = "5737ad06b09a902067dac4b6b011b103314d77c6";
 const VALIDATION_BASE_SHA = "6d317a3074340f6091e42810010e251d055be8c2";
 const CANDIDATE_REF = "sunlit/fix/issue-195819";
@@ -80,9 +80,6 @@ function remoteHead(url, ref) {
   return output.split(/\s+/u)[0] || "";
 }
 
-if (remoteHead(upstreamUrl, "main") !== MAIN_SHA) {
-  throw new Error("Upstream main moved after the comparison SHA was pinned");
-}
 if (remoteHead(candidateUrl, CANDIDATE_REF) !== CANDIDATE_SHA) {
   throw new Error("The public PR head ref moved after the comparison SHA was pinned");
 }
@@ -90,13 +87,14 @@ if (remoteHead(candidateUrl, CANDIDATE_REF) !== CANDIDATE_SHA) {
 execute("git", ["init", "--bare", "-q", gitRepo]);
 execute("git", [
   "--git-dir", gitRepo, "fetch", "--no-tags", "--depth=64", "--filter=blob:none",
-  upstreamUrl, "refs/heads/main:refs/remotes/upstream/main",
+  upstreamUrl, MAIN_SHA,
 ]);
+execute("git", ["--git-dir", gitRepo, "update-ref", "refs/remotes/upstream/pinned-main", "FETCH_HEAD"]);
 execute("git", [
   "--git-dir", gitRepo, "fetch", "--no-tags", "--depth=64", "--filter=blob:none",
   candidateUrl, "refs/heads/" + CANDIDATE_REF + ":refs/remotes/candidate/pr",
 ]);
-assert.equal(execute("git", ["--git-dir", gitRepo, "rev-parse", "refs/remotes/upstream/main"]), MAIN_SHA);
+assert.equal(execute("git", ["--git-dir", gitRepo, "rev-parse", "refs/remotes/upstream/pinned-main"]), MAIN_SHA);
 assert.equal(execute("git", ["--git-dir", gitRepo, "rev-parse", "refs/remotes/candidate/pr"]), CANDIDATE_SHA);
 execute("git", ["--git-dir", gitRepo, "worktree", "add", "--detach", mainTree, MAIN_SHA]);
 execute("git", ["--git-dir", gitRepo, "worktree", "add", "--detach", candidateTree, CANDIDATE_SHA]);
