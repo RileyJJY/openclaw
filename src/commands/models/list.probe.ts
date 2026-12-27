@@ -60,6 +60,7 @@ import {
   normalizeSecretInputString,
   resolveSecretInputRef,
 } from "../../config/types.secrets.js";
+import { OPENAI_COMPATIBLE_EMBEDDING_PROVIDER_ID } from "../../plugins/embedding-provider-config.js";
 import { type SecretRefResolveCache, resolveSecretRefString } from "../../secrets/resolve.js";
 import { appendConfigPathSegment } from "../../shared/dot-path.js";
 import { monotonicNow } from "../../shared/monotonic-time.js";
@@ -71,6 +72,71 @@ import {
   selectProbeModel,
 } from "./list.probe.models.js";
 import { formatMs } from "./shared.js";
+
+const EMBEDDING_PROBE_INPUT = "OpenClaw provider availability check";
+
+async function probeOpenAICompatibleEmbeddingCapability(params: {
+  cfg: OpenClawConfig;
+  agentDir: string;
+  workspaceDir: string;
+  target: AuthProbeTarget;
+  timeoutMs: number;
+  abortSignal?: AbortSignal;
+}): Promise<boolean> {
+  if (
+    !params.target.model ||
+    (params.target.profileId && !params.target.boundValue) ||
+    resolveMergedModelProviderEntry(params.cfg, params.target.provider)?.providerConfig.api !==
+      "openai-completions" ||
+    resolveProviderIdForAuth(params.target.provider, {
+      config: params.cfg,
+      workspaceDir: params.workspaceDir,
+    }) === "anthropic"
+  ) {
+    return false;
+  }
+
+  const { getCoreEmbeddingProvider } = await import("../../plugins/core-embedding-providers.js");
+  const adapter = getCoreEmbeddingProvider(OPENAI_COMPATIBLE_EMBEDDING_PROVIDER_ID)?.adapter;
+  if (!adapter) {
+    return false;
+  }
+
+  const controller = new AbortController();
+  const abortFromProbe = () => controller.abort(params.abortSignal?.reason);
+  if (params.abortSignal?.aborted) {
+    abortFromProbe();
+  } else {
+    params.abortSignal?.addEventListener("abort", abortFromProbe, { once: true });
+  }
+  const timeout = setTimeout(() => controller.abort(), params.timeoutMs);
+  let embeddingProvider: Awaited<ReturnType<typeof adapter.create>>["provider"] = null;
+  try {
+    const created = await adapter.create({
+      config: params.cfg,
+      agentDir: params.agentDir,
+      provider: params.target.provider,
+      model: params.target.model.model,
+      ...(params.target.boundValue && !params.target.useRuntimeAuth
+        ? { remote: { apiKey: params.target.boundValue } }
+        : {}),
+    });
+    embeddingProvider = created.provider;
+    if (!embeddingProvider) {
+      return false;
+    }
+    const vector = await embeddingProvider.embed(EMBEDDING_PROBE_INPUT, {
+      signal: controller.signal,
+    });
+    return vector.length > 0 && vector.every(Number.isFinite);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    params.abortSignal?.removeEventListener("abort", abortFromProbe);
+    await Promise.resolve(embeddingProvider?.close?.()).catch(() => undefined);
+  }
+}
 
 export { redactAuthProbeError };
 
@@ -832,6 +898,18 @@ export async function runAuthProbes(
                 }),
               );
               if (!completionResult.text.trim()) {
+                if (
+                  await probeOpenAICompatibleEmbeddingCapability({
+                    cfg,
+                    agentDir,
+                    workspaceDir,
+                    target,
+                    timeoutMs,
+                    abortSignal: probeAbortSignal,
+                  })
+                ) {
+                  return buildResult("ok");
+                }
                 return buildResult("format", "The provider returned no visible text.");
               }
               if (target.onVerified) {
@@ -850,12 +928,23 @@ export async function runAuthProbes(
               ) {
                 await target.recovery?.recordSharedLimit(err.cause);
               }
-              return buildResult(
-                described.reason
-                  ? (PROBE_STATUS_BY_FAILOVER_REASON[described.reason] ?? "unknown")
-                  : "unknown",
-                redactAuthProbeError(described.message),
-              );
+              const status = described.reason
+                ? (PROBE_STATUS_BY_FAILOVER_REASON[described.reason] ?? "unknown")
+                : "unknown";
+              if (
+                (status === "format" || status === "unknown") &&
+                (await probeOpenAICompatibleEmbeddingCapability({
+                  cfg,
+                  agentDir,
+                  workspaceDir,
+                  target,
+                  timeoutMs,
+                  abortSignal: probeAbortSignal,
+                }))
+              ) {
+                return buildResult("ok");
+              }
+              return buildResult(status, redactAuthProbeError(described.message));
             } finally {
               await work.settle(async () => {
                 if (isolatedAgentDir) {

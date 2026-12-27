@@ -16,6 +16,9 @@ type RunnerParams = Parameters<
 const mocks = vi.hoisted(() => ({
   allowInferenceImport: false,
   runner: vi.fn<(params: RunnerParams) => Promise<{ text: string }>>(),
+  embedding: vi.fn(),
+  embeddingCreate: vi.fn(),
+  getCoreEmbeddingProvider: vi.fn(),
 }));
 
 // mock-isolation: Probe tests use fixture-owned credentials, catalog rows, and inference dispatch without provider calls.
@@ -23,6 +26,10 @@ vi.doMock("../../agents/isolated-completion.js", () => {
   assert(mocks.allowInferenceImport, "isolated-completion should stay lazy for probe imports");
   return { runIsolatedCompletion: mocks.runner };
 });
+vi.doMock("../../plugins/core-embedding-providers.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../plugins/core-embedding-providers.js")>()),
+  getCoreEmbeddingProvider: mocks.getCoreEmbeddingProvider,
+}));
 vi.doMock("../../agents/auth-profiles.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../agents/auth-profiles.js")>();
   return {
@@ -54,6 +61,13 @@ beforeEach(async () => {
     params.onRequestComplete?.(13);
     return { text: "OK" };
   });
+  mocks.embedding.mockReset().mockResolvedValue([0.1, 0.2]);
+  mocks.embeddingCreate.mockReset().mockImplementation(async () => ({
+    provider: { embed: mocks.embedding },
+  }));
+  mocks.getCoreEmbeddingProvider.mockReset().mockReturnValue({
+    adapter: { create: mocks.embeddingCreate },
+  });
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -63,6 +77,7 @@ afterEach(async () => {
 afterAll(() => {
   vi.doUnmock("../../agents/isolated-completion.js");
   vi.doUnmock("../../agents/auth-profiles.js");
+  vi.doUnmock("../../plugins/core-embedding-providers.js");
 });
 
 function providerConfig(overrides: Partial<ModelProviderConfig>): ModelProviderConfig {
@@ -80,6 +95,35 @@ function probeInput(cfg: OpenClawConfig, options: Partial<ProbeParams["options"]
     providers: ["openai"],
     modelCandidates: ["openai/gpt-5.5"],
     options: { provider: "openai", timeoutMs: 5_000, concurrency: 1, maxTokens: 8, ...options },
+  };
+}
+
+function configuredProviderProbeInput(
+  provider: string,
+  api: ModelProviderConfig["api"],
+  model: string,
+  auth: ModelProviderConfig["auth"],
+  apiKey?: string,
+): ProbeParams {
+  const cfg: OpenClawConfig = {
+    models: {
+      providers: {
+        [provider]: providerConfig({
+          api,
+          auth,
+          ...(apiKey ? { apiKey } : {}),
+          baseUrl: "http://127.0.0.1:19991/v1",
+          models: [modelDefinition(model)],
+        }),
+      },
+    },
+  };
+  const input = probeInput(cfg, { includeDirectKeys: true });
+  return {
+    ...input,
+    providers: [provider],
+    modelCandidates: [`${provider}/${model}`],
+    options: { ...input.options, provider },
   };
 }
 
@@ -101,6 +145,80 @@ it("reports failover reasons through probe results", async () => {
     const report = await probe.runAuthProbes(probeInput({}, { profileIds: ["openai:profile"] }));
     expect(report.results).toMatchObject([{ status: expected, error: "probe failed" }]);
   }
+});
+
+it("accepts an OpenAI-compatible embedding check when a model rejects chat completion", async () => {
+  const input = configuredProviderProbeInput(
+    "embedding",
+    "openai-completions",
+    "bge-m3",
+    "none",
+  );
+  mocks.runner.mockRejectedValueOnce({
+    name: "FailoverError",
+    message: "The model does not support chat completions.",
+  });
+
+  const report = await probe.runAuthProbes(input);
+
+  expect(report.results).toMatchObject([
+    { provider: "embedding", model: "embedding/bge-m3", status: "ok" },
+  ]);
+  expect(mocks.getCoreEmbeddingProvider).toHaveBeenCalledWith("openai-compatible");
+  expect(mocks.embeddingCreate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      config: input.cfg,
+      agentDir: state.agentDir(),
+      provider: "embedding",
+      model: "bge-m3",
+    }),
+  );
+  expect(mocks.embedding).toHaveBeenCalledWith(
+    "OpenClaw provider availability check",
+    expect.objectContaining({ signal: expect.any(AbortSignal) }),
+  );
+});
+
+it("preserves the chat failure when the embedding endpoint is unavailable", async () => {
+  const input = configuredProviderProbeInput(
+    "embedding",
+    "openai-completions",
+    "bge-m3",
+    "none",
+  );
+  mocks.runner.mockRejectedValueOnce({
+    name: "FailoverError",
+    message: "The model does not support chat completions.",
+  });
+  mocks.embedding.mockRejectedValueOnce(new Error("embedding endpoint unavailable"));
+
+  const report = await probe.runAuthProbes(input);
+
+  expect(report.results).toMatchObject([
+    { provider: "embedding", model: "embedding/bge-m3", status: "unknown" },
+  ]);
+  expect(mocks.embedding).toHaveBeenCalledOnce();
+});
+
+it("does not use the embedding fallback for Anthropic providers", async () => {
+  const input = configuredProviderProbeInput(
+    "anthropic",
+    "openai-completions",
+    "claude-sonnet-4-6",
+    "api-key",
+    "synthetic-anthropic-key",
+  );
+  mocks.runner.mockRejectedValueOnce({
+    name: "FailoverError",
+    message: "Anthropic probe failed.",
+  });
+
+  const report = await probe.runAuthProbes(input);
+
+  expect(report.results).toMatchObject([
+    { provider: "anthropic", status: "unknown", error: "Anthropic probe failed." },
+  ]);
+  expect(mocks.getCoreEmbeddingProvider).not.toHaveBeenCalled();
 });
 
 it("distinguishes private and shared endpoints with inferred audio capabilities", async () => {
