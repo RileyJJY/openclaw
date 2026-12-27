@@ -121,6 +121,20 @@ export async function previewUpdateCommand(params: {
   malformedConfig?: ConfigFileSnapshot;
 }): Promise<void> {
   const { target, prepared, opts } = params;
+  const env = opts.run?.env ?? process.env;
+  const linuxDryRun = process.platform === "linux" && opts.dryRun;
+  let ownedForPreview: boolean | undefined;
+  let releaseConversionForPreview: boolean | undefined;
+  if (linuxDryRun && !params.malformedConfig) {
+    ownedForPreview = await hasReleaseUpdateOwner(env);
+    releaseConversionForPreview =
+      !ownedForPreview &&
+      (prepared.installKind === "package" || target.updateInstallKind === "package") &&
+      !target.packageAlreadyCurrent &&
+      !isMainPackageTarget(normalizeTag(opts.tag)) &&
+      !(await findSystemServicePackageUnit(env, target.root)) &&
+      !(await isNodeOnlyUpdateInstallation(env));
+  }
   const preflight =
     params.preflight ??
     (await preflightUpdateCommandSchemas({
@@ -131,6 +145,12 @@ export async function previewUpdateCommand(params: {
       packageTargetVersion: target.targetVersion ?? undefined,
       opts,
       malformedConfig: params.malformedConfig,
+      skipPackageConsumerCheck:
+        linuxDryRun &&
+        releaseConversionForPreview === true &&
+        !target.managedServiceRoot &&
+        !target.managedServiceRootRedirect &&
+        !prepared.controlPlaneUpdateSentinelMeta,
       expectedForeground:
         prepared.controlPlaneUpdateSentinelMeta?.completionOwner === "gateway-restart" || undefined,
     }));
@@ -169,8 +189,7 @@ export async function previewUpdateCommand(params: {
         });
       }
     }
-    const env = opts.run?.env ?? process.env;
-    const owned = await hasReleaseUpdateOwner(env);
+    const owned = ownedForPreview ?? (await hasReleaseUpdateOwner(env));
     const gitRelease = prepared.installKind === "git" && target.updateInstallKind === "git";
     const pin =
       (target.previewFrontend && !target.packageAlreadyCurrent) || gitRelease
@@ -195,13 +214,14 @@ export async function previewUpdateCommand(params: {
     // The first update of a package install also prepares a managed release (tryRunReleaseUpdateCommand).
     // Root may instead replace the package of a system unit (tryRunSystemServicePackageUpdate).
     const releaseConversion =
-      !params.malformedConfig &&
-      !owned &&
-      (prepared.installKind === "package" || target.updateInstallKind === "package") &&
-      !target.packageAlreadyCurrent &&
-      !isMainPackageTarget(normalizeTag(opts.tag)) &&
-      !(await findSystemServicePackageUnit(env, target.root)) &&
-      !(await isNodeOnlyUpdateInstallation(env));
+      releaseConversionForPreview ??
+      (!params.malformedConfig &&
+        !owned &&
+        (prepared.installKind === "package" || target.updateInstallKind === "package") &&
+        !target.packageAlreadyCurrent &&
+        !isMainPackageTarget(normalizeTag(opts.tag)) &&
+        !(await findSystemServicePackageUnit(env, target.root)) &&
+        !(await isNodeOnlyUpdateInstallation(env)));
     const firstRelease =
       releaseConversion &&
       prepared.installKind === "package" &&
@@ -435,6 +455,7 @@ export async function preflightUpdateCommandSchemas(params: {
   expectedForeground?: true;
   candidateAdmissionChecks?: readonly string[];
   malformedConfig?: ConfigFileSnapshot;
+  skipPackageConsumerCheck?: boolean;
   opts: Pick<
     UpdateCommandOptions,
     "dryRun" | "json" | "run" | "runtimeRecoveryEnv" | "tag" | "sha"
@@ -508,6 +529,7 @@ export async function preflightUpdateCommandSchemas(params: {
         legacyConfigPlan: params.legacyConfigPlan,
         callerLegacyConfigPlan: params.callerLegacyConfigPlan,
         candidateAdmissionChecks,
+        skipPackageConsumerCheck: params.skipPackageConsumerCheck,
         expectedForeground:
           params.expectedForeground || run?.completionOwner === "gateway-restart" || undefined,
       };

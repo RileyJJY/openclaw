@@ -185,6 +185,80 @@ it.each([
 
 describe("package update entry point", () => {
   const { fixture } = installFreshUpdateFixture();
+  it("previews a Linux package release with an unavailable service manager", async () => {
+    const platform = "linux";
+    mockProcessPlatform(platform);
+    vi.mocked(databaseContext.inspectUpdateDatabaseContexts).mockRestore();
+    vi.stubEnv("OPENCLAW_STATE_DIR", path.join(process.env.HOME!, ".openclaw"));
+    vi.stubEnv("OPENCLAW_CONFIG_PATH", path.join(process.env.OPENCLAW_STATE_DIR!, "openclaw.json"));
+    vi.mocked(processIdentity.getFileLockProcessStartTime).mockRestore();
+    openOpenClawStateDatabase();
+    writeFixtureJsonSync(process.env.OPENCLAW_CONFIG_PATH!, {});
+    for (const [key, name] of [
+      ["TMPDIR", "tmp"],
+      ["XDG_CACHE_HOME", "cache"],
+    ] as const) {
+      const directory = path.join(process.env.HOME!, name);
+      fs.mkdirSync(directory, { recursive: true });
+      vi.stubEnv(key, directory);
+    }
+    writeFixtureJsonSync(path.join(fixture.root, "package.json"), {
+      name: "openclaw",
+      version: "2026.9.1",
+    });
+    const inspect = databaseContext.inspectUpdateDatabaseContexts;
+    vi.spyOn(databaseContext, "inspectUpdateDatabaseContexts").mockImplementation((params) =>
+      withMockedPlatform(platform, () => inspect(params)),
+    );
+    const native = unavailableService("systemd-user-bus-unavailable");
+    const live = withMockedPlatform(platform, () => gatewayOwner());
+    vi.spyOn(processes, "readGatewayLockProcessCmdline").mockReturnValue(["openclaw-gateway"]);
+    const backup = vi.spyOn(packageFilesystem, "backupNpmPackageRoot");
+    const snapshot = () =>
+      listDirectoryTreeStrictSync(process.env.HOME!).map(({ relativePath }) => relativePath);
+    const before = snapshot();
+    const databaseBefore = fs.readFileSync(resolveOpenClawStateSqlitePath());
+    try {
+      await updateCommand({ json: true, yes: true, dryRun: true });
+      expect(defaultRuntime.writeJson).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dryRun: true,
+          targetVersion: "2026.9.2",
+          actions: expect.arrayContaining([expect.stringMatching(/^Prepare package release/)]),
+        }),
+      );
+      expect(native.readCommand).toHaveBeenCalled();
+      expect(defaultRuntime.error).not.toHaveBeenCalled();
+      expect(fs.readFileSync(resolveOpenClawStateSqlitePath())).toEqual(databaseBefore);
+      expect(snapshot()).toEqual(before);
+      expect(backup).not.toHaveBeenCalled();
+      expect(native.stop).not.toHaveBeenCalled();
+      expect(await readPackageVersion(fixture.root)).toBe("2026.9.1");
+
+      const inPlace = await updateCommand({
+        tag: "main",
+        json: true,
+        yes: true,
+        dryRun: true,
+      }).catch((error: unknown) => error);
+      expect(inPlace).toBeInstanceOf(Error);
+      expect(
+        inPlace instanceof ExitError
+          ? inPlace.code
+          : inPlace instanceof UpdateCommandFailure
+            ? inPlace.exitCode
+            : undefined,
+      ).toBe(1);
+      expect(defaultRuntime.writeJson).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: "error", reason: "gateway-stop-unverified" }),
+      );
+      expect(native.readCommand).toHaveBeenCalled();
+      expect(native.stop).not.toHaveBeenCalled();
+    } finally {
+      live.release();
+    }
+  });
+
   it("refuses a malformed package preview with an uninspectable live Gateway", async () => {
     const platform = "linux";
     vi.mocked(databaseContext.inspectUpdateDatabaseContexts).mockRestore();

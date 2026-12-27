@@ -60,7 +60,10 @@ export async function inspectUpdateManagedServices(params: UpdateManagedServiceI
   return await withCommandProcessScope(() => inspectUpdateManagedServicesInScope(params));
 }
 
-async function inspectUpdateManagedServicesInScope(params: UpdateManagedServiceInspectionParams) {
+async function inspectUpdateManagedServicesInScope(
+  params: UpdateManagedServiceInspectionParams,
+  options?: { skipPackageConsumerCheck?: boolean },
+) {
   const foreground = await resolveForegroundUpdateAdmission({
     root: params.roots[0],
     expectedForeground: params.expectedForeground,
@@ -103,6 +106,7 @@ async function inspectUpdateManagedServicesInScope(params: UpdateManagedServiceI
       );
     }
     if (
+      !options?.skipPackageConsumerCheck &&
       params.updateInstallKind === "package" &&
       !params.packageAlreadyCurrent &&
       inspected.serviceUpdateVerdict?.kind === "unavailable"
@@ -157,10 +161,13 @@ export async function inspectUpdateDatabaseContexts(
     legacyConfigPlan?: LegacyConfigUpdatePlan;
     callerLegacyConfigPlan?: LegacyConfigUpdatePlan;
     candidateAdmissionChecks?: readonly string[];
+    skipPackageConsumerCheck?: boolean;
   },
 ) {
   return await withCommandProcessScope(async () => {
-    const inspected = await inspectUpdateManagedServicesInScope(params);
+    const inspected = await inspectUpdateManagedServicesInScope(params, {
+      skipPackageConsumerCheck: params.skipPackageConsumerCheck,
+    });
     const configValidation = params.candidateAdmissionChecks?.includes("config")
       ? ("candidate" as const)
       : undefined;
