@@ -8,9 +8,8 @@
     "src/agents/prepared-model-runtime.catalog-owner.test.ts",
     "src/agents/prepared-model-runtime.sources.test.ts"
   ],
-  "proofSha256": "0564d520afb53f00d33564d26b181713fbd4c3f78b6534201045ae9daaccfc64",
+  "proofSha256": "61b92302a475c42962a8818fc5437f605e2651f95b694e79c632ccaa655a1bfe",
   "countOnly": true,
-  "probeAgents": 16,
-  "mainSha": "1f1afeb1367635da0b905a1e445ec8e60009f624",
-  "diagnosticOnly": true
+  "probeAgents": 470,
+  "mainSha": "1f1afeb1367635da0b905a1e445ec8e60009f624"
 }

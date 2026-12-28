@@ -679,6 +679,7 @@ async function connectInspector(port, tracker) {
         throw new Error("Cannot probe the publication-to-owner handoff without the live agents.list context and synchronous Gateway batch internals");
       }
       tracker.events.push({ order: ++tracker.eventOrder, kind: "handoff-probe-start", agentCount: tracker.gatewayBatchAgentCount });
+      await command("Runtime.evaluate", { expression: "globalThis.__openclawBenchmarkCountWindow = true", returnByValue: true });
       const result = await command("Runtime.evaluate", {
         expression: "globalThis.__openclawBenchmarkHandoffProbeEnabled = false; (() => { try { const config = globalThis.__openclawBenchmarkGetSnapshot(); const agentIds = globalThis.__openclawBenchmarkSavedAgentIds; let results; globalThis.__openclawBenchmarkCatalogDebugEnabled = true; try { results = globalThis.__openclawBenchmarkSyncCatalogBatch(config, agentIds, { includeSessionRowPolicy: false }); } finally { globalThis.__openclawBenchmarkCatalogDebugEnabled = false; } const statuses = results.reduce((counts, result) => { counts[result?.status || 'missing'] = (counts[result?.status || 'missing'] || 0) + 1; return counts; }, {}); const rejectedExamples = results.filter((result) => result?.status === 'rejected').slice(0, 3).map((result) => String(result.reason?.stack || result.reason)); let ownerDiagnostics; try { ownerDiagnostics = globalThis.__openclawBenchmarkOwnerDiagnostics(config, agentIds); } catch (error) { ownerDiagnostics = { diagnosticError: String(error?.stack || error) }; } return { agentCount: results.length, preparedCatalogCount: results.filter((result) => result?.status === 'fulfilled' && result.value).length, catalogStatuses: statuses, rejectedExamples, ownerDiagnostics }; } catch (error) { return { probeError: String(error?.stack || error) }; } })()",
         returnByValue: true,
@@ -693,7 +694,7 @@ async function connectInspector(port, tracker) {
       tracker.events.push({ order: ++tracker.eventOrder, kind: "handoff-probe-complete", ...probeResult });
     } else if (purpose === "fingerprint" && tracker.phase === "probing-handoff") {
       const frame = frames.find((item) => item.functionName === "modelRuntimeConfigFingerprint") || top;
-      const objectId = await evaluateFrame(frame, "(() => { globalThis.__openclawBenchmarkHashTargets.add(config); return globalThis.__openclawBenchmarkObjectId(config); })()");
+      const objectId = await evaluateFrame(frame, "globalThis.__openclawBenchmarkObjectId(config)");
       const record = tracker.objects.get(objectId) || { objectId, newConfigIds: new Set(), fingerprintCalls: 0, hashCalls: 0, cacheHits: 0, serializations: 0, phases: {} };
       tracker.objects.set(objectId, record);
       record.fingerprintCalls += 1;
@@ -712,13 +713,16 @@ async function connectInspector(port, tracker) {
         tracker.calibrationCalls += 1;
         if (!sample.cacheHit) tracker.calibrationMisses += 1;
       } else {
-        const record = tracker.objects.get(sample.objectId) || { objectId: sample.objectId, newConfigIds: new Set(), fingerprintCalls: 0, hashCalls: 0, cacheHits: 0, serializations: 0, phases: {} };
+        const record = tracker.objects.get(sample.objectId) || { objectId: sample.objectId, newConfigIds: new Set(), fingerprintCalls: 0, hashCalls: 0, cacheHits: 0, hashCacheMisses: 0, serializations: 0, phases: {} };
         tracker.objects.set(sample.objectId, record);
         record.hashCalls += 1;
         if (sample.cacheHit) record.cacheHits += 1;
-        else record.serializations += 1;
+        else {
+          record.hashCacheMisses = (record.hashCacheMisses ?? 0) + 1;
+          record.serializations += 1;
+        }
         record.phases[tracker.phase] = (record.phases[tracker.phase] || 0) + 1;
-        tracker.events.push({ order: ++tracker.eventOrder, kind: "serialization", objectId: sample.objectId, cacheHit: sample.cacheHit });
+        tracker.events.push({ order: ++tracker.eventOrder, kind: sample.cacheHit ? "hash-cache-hit" : "serialization", objectId: sample.objectId, cacheHit: sample.cacheHit });
         if (!tracker.serializationCallerFrame && !sample.cacheHit) {
           tracker.serializationCallerFrame = frames.slice(0, 12).map((item) => ({
             function: item.functionName,
@@ -752,14 +756,14 @@ async function connectInspector(port, tracker) {
       await command("Runtime.enable");
       await command("Debugger.enable");
       await command("Runtime.evaluate", {
-        expression: "globalThis.__openclawBenchmarkIds = new WeakMap(); globalThis.__openclawBenchmarkHashTargets = new WeakSet(); globalThis.__openclawBenchmarkNextId = 0; globalThis.__openclawBenchmarkObjectId = (value) => { let id = globalThis.__openclawBenchmarkIds.get(value); if (id === undefined) { id = ++globalThis.__openclawBenchmarkNextId; globalThis.__openclawBenchmarkIds.set(value, id); } return id; }; true",
+        expression: "globalThis.__openclawBenchmarkIds = new WeakMap(); globalThis.__openclawBenchmarkCountWindow = false; globalThis.__openclawBenchmarkNextId = 0; globalThis.__openclawBenchmarkObjectId = (value) => { let id = globalThis.__openclawBenchmarkIds.get(value); if (id === undefined) { id = ++globalThis.__openclawBenchmarkNextId; globalThis.__openclawBenchmarkIds.set(value, id); } return id; }; true",
         returnByValue: true,
       });
       const targets = [
         ["src/gateway/server-methods/optional-model-catalog.ts", "readPreparedServerMethodModelCatalogs", "gatewayBatch", "globalThis.__openclawBenchmarkSavedGatewayContext === undefined"],
         ["src/agents/prepared-model-runtime.owner.ts", "advancePreparedModelRuntimeOwnerConfig", "advance", "owner.input.config !== config"],
         ["src/agents/prepared-model-runtime.owner.ts", "modelRuntimeConfigFingerprint", "fingerprint", "config !== getRuntimeConfigSnapshot()"],
-        ["src/config/runtime-snapshot-value-fact.ts", "hashRuntimeConfigValue", "hash", "globalThis.__openclawBenchmarkHashTargets.has(value)"],
+      ["src/config/runtime-snapshot-value-fact.ts", "hashRuntimeConfigValue", "hash", "globalThis.__openclawBenchmarkCountWindow === true"],
       ];
       for (const [relative, exportName, purpose, condition] of targets) {
         const suffix = "/" + relative;
@@ -1026,10 +1030,18 @@ async function prepareCountInstrumentation(runtime) {
   if (captured.result?.value !== true) throw new Error("Could not capture the published runtime config before count calibration");
   tracker.phase = "calibration";
   await inspector.command("Runtime.evaluate", {
-    expression: "globalThis.__openclawBenchmarkCountTarget = Object.freeze(structuredClone(globalThis.__openclawBenchmarkPreviousPublishedConfig)); globalThis.__openclawBenchmarkHashTargets.add(globalThis.__openclawBenchmarkCountTarget); globalThis.__openclawBenchmarkHashFunction(globalThis.__openclawBenchmarkCountTarget)",
+    expression: "globalThis.__openclawBenchmarkCountWindow = true",
+    returnByValue: true,
+  });
+  await inspector.command("Runtime.evaluate", {
+    expression: "globalThis.__openclawBenchmarkCountTarget = Object.freeze(structuredClone(globalThis.__openclawBenchmarkPreviousPublishedConfig)); globalThis.__openclawBenchmarkHashFunction(globalThis.__openclawBenchmarkCountTarget)",
     returnByValue: true,
   });
   await inspector.flush();
+  await inspector.command("Runtime.evaluate", {
+    expression: "globalThis.__openclawBenchmarkCountWindow = false",
+    returnByValue: true,
+  });
   if (tracker.calibrationCalls !== 1 || tracker.calibrationMisses !== 1) {
     throw new Error("Serialization counter calibration expected exactly one uncached helper call: " + JSON.stringify({ calibrationCalls: tracker.calibrationCalls, calibrationMisses: tracker.calibrationMisses, breakpointHits: tracker.breakpointHits, errors: tracker.errors.slice(0, 3) }));
   }
@@ -1038,7 +1050,7 @@ async function prepareCountInstrumentation(runtime) {
     returnByValue: true,
   });
   await inspector.command("Runtime.evaluate", {
-    expression: "globalThis.__openclawBenchmarkHashTargets.delete(globalThis.__openclawBenchmarkCountTarget); globalThis.__openclawBenchmarkCountTarget = undefined",
+    expression: "globalThis.__openclawBenchmarkCountTarget = undefined",
     returnByValue: true,
   });
   tracker.calibrated = true;
@@ -1099,6 +1111,10 @@ async function measureReload(runtime, condition, mode, shouldProfile, pairIndex)
     tracker.handoffProbeExecuted = false;
     tracker.handoffProbeResults = 0;
     tracker.errors.length = 0;
+    await inspector.command("Runtime.evaluate", {
+      expression: "globalThis.__openclawBenchmarkCountWindow = false",
+      returnByValue: true,
+    });
     tracker.phase = "awaiting-handoff";
   } else {
     tracker.phase = "idle";
@@ -1190,7 +1206,13 @@ async function measureReload(runtime, condition, mode, shouldProfile, pairIndex)
 
   const handoffDurationMs = performance.now() - handoffStarted;
   const countWindow = mode === "count" ? await waitForCountEventsToSettle(inspector, tracker) : null;
-  if (mode === "count") tracker.phase = "idle";
+  if (mode === "count") {
+    await inspector.command("Runtime.evaluate", {
+      expression: "globalThis.__openclawBenchmarkCountWindow = false",
+      returnByValue: true,
+    });
+    tracker.phase = "idle";
+  }
   const loopResult = await inspector.command("Runtime.evaluate", {
     expression: "globalThis.__openclawBenchmarkLoop.metrics()",
     returnByValue: true,
@@ -1219,6 +1241,7 @@ async function measureReload(runtime, condition, mode, shouldProfile, pairIndex)
       newConfigIds: [...record.newConfigIds].sort((left, right) => left - right),
       hashHelperCalls: record.hashCalls,
       hashCacheHits: record.cacheHits,
+      hashCacheMisses: record.hashCacheMisses ?? 0,
       actualSerializations: record.serializations,
       fingerprintCalls: record.fingerprintCalls,
       readBatchMemoHits: Math.max(0, record.fingerprintCalls - record.hashCalls),
@@ -1456,8 +1479,15 @@ const candidateCacheHits = countTotal(candidateCount, "hashCacheHits");
 const baselineRepeated = baselineCount.countEvidence.objectCounts.filter((object) => object.actualSerializations > 1).length;
 const candidateRepeated = candidateCount.countEvidence.objectCounts.filter((object) => object.actualSerializations > 1).length;
 const baselineAtMostOncePerObject = baselineCount.countEvidence.objectCounts.every((object) => object.actualSerializations <= 1);
-const ownerAdvancesAbsent = baselineCount.countEvidence.ownerAdvancesDuringHandoffWindow === 0
-  && candidateCount.countEvidence.ownerAdvancesDuringHandoffWindow === 0;
+const ownerAdvancesAfterReadProbe = (sample) => {
+  const probeCompleteOrder = sample.countEvidence.events.find((event) => event.kind === "handoff-probe-complete")?.order;
+  const advances = sample.countEvidence.events.filter((event) => event.kind === "owner-advance");
+  return probeCompleteOrder !== undefined
+    && advances.length === TARGET_AGENTS
+    && advances.every((event) => event.order > probeCompleteOrder);
+};
+const ownerAdvancesAfterProbe = ownerAdvancesAfterReadProbe(baselineCount)
+  && ownerAdvancesAfterReadProbe(candidateCount);
 const handoffProbeObserved = baselineCount.countEvidence.gatewayContextCaptured
   && candidateCount.countEvidence.gatewayContextCaptured
   && baselineCount.countEvidence.batchInternalsCaptured
@@ -1470,7 +1500,7 @@ const handoffProbeObserved = baselineCount.countEvidence.gatewayContextCaptured
   && candidateCount.countEvidence.gatewayBatchAgentCount === TARGET_AGENTS
   && baselineCount.countEvidence.handoffProbeResults?.agentCount === TARGET_AGENTS
   && candidateCount.countEvidence.handoffProbeResults?.agentCount === TARGET_AGENTS
-  && ownerAdvancesAbsent;
+  && ownerAdvancesAfterProbe;
 const candidateAtMostOncePerObject = candidateCount.countEvidence.objectCounts.every((object) => object.actualSerializations <= 1);
 report.serializationCountComparison = {
   condition: "warm",
@@ -1483,7 +1513,7 @@ report.serializationCountComparison = {
   repeatedSerializationObjects: { main: baselineRepeated, candidate: candidateRepeated },
   baselineAtMostOncePerObject,
   candidateAtMostOncePerObject,
-  ownerAdvancesAbsent,
+  ownerAdvancesAfterProbe,
   handoffProbeObserved,
   specificCallerSavings: baselineSerializations > candidateSerializations
     && baselineHelperCalls > candidateHelperCalls
@@ -1501,7 +1531,7 @@ console.log("VINCENT_BENCHMARK_SUMMARY " + JSON.stringify(report));
 if (p95Regression) throw new Error("Candidate p95 increased by at least 20% (or the baseline was zero) for the 470-agent handoff");
 if (serializationRegression) throw new Error("Candidate performed more actual config serializations than main");
 if (!report.fleetStatePreserved || !handoffProbeObserved || !report.serializationCountComparison.optimizationDemonstrated || !report.serializationCountComparison.specificCallerSavings) {
-  throw new Error("Vincent handoff probe needs a real " + TARGET_AGENTS + "-agent Gateway caller, no owner advances during the read-only probe, and fewer actual config serializations for the captured caller: " + JSON.stringify(report.serializationCountComparison));
+  throw new Error("Vincent handoff probe needs a real " + TARGET_AGENTS + "-agent Gateway caller, complete owner advances after the synchronous read probe, and fewer actual config serializations for the captured caller: " + JSON.stringify(report.serializationCountComparison));
 }
 await rm(workRoot, { recursive: true, force: true });
 
