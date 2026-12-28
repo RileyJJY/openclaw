@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "repository": "RileyJJY/openclaw",
+  "profile": "runtime",
+  "head": "5737ad06b09a902067dac4b6b011b103314d77c6",
+  "base": "6d317a3074340f6091e42810010e251d055be8c2",
+  "tests": [
+    "src/agents/prepared-model-runtime.catalog-owner.test.ts",
+    "src/agents/prepared-model-runtime.sources.test.ts"
+  ],
+  "proofSha256": "853cadfa9fe325c183cf8526b08d421af397bf6cd77163c2e3808fc49c614798",
+  "countOnly": true,
+  "probeAgents": 16
+}
