@@ -8,7 +8,7 @@
     "src/agents/prepared-model-runtime.catalog-owner.test.ts",
     "src/agents/prepared-model-runtime.sources.test.ts"
   ],
-  "proofSha256": "3d1ec46fe72824dd9b6fe9020ae2fbec7836c9247e46c1b59c053ca4fb29281a",
+  "proofSha256": "0564d520afb53f00d33564d26b181713fbd4c3f78b6534201045ae9daaccfc64",
   "countOnly": true,
   "probeAgents": 16,
   "mainSha": "1f1afeb1367635da0b905a1e445ec8e60009f624",

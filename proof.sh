@@ -690,7 +690,6 @@ async function connectInspector(port, tracker) {
       tracker.handoffProbeResults = result.exceptionDetails
         ? { probeException: result.exceptionDetails.exception?.description || result.exceptionDetails.text || "uncaught probe exception" }
         : probeResult;
-      tracker.phase = "handoff-complete";
       tracker.events.push({ order: ++tracker.eventOrder, kind: "handoff-probe-complete", ...probeResult });
     } else if (purpose === "fingerprint" && tracker.phase === "probing-handoff") {
       const frame = frames.find((item) => item.functionName === "modelRuntimeConfigFingerprint") || top;
@@ -734,7 +733,7 @@ async function connectInspector(port, tracker) {
       const record = tracker.objects.get(ids.oldConfigId) || { objectId: ids.oldConfigId, newConfigIds: new Set(), fingerprintCalls: 0, hashCalls: 0, cacheHits: 0, serializations: 0, phases: {} };
       record.newConfigIds.add(ids.newConfigId);
       tracker.objects.set(ids.oldConfigId, record);
-      tracker.ownerAdvancesDuringHandoffProbe += 1;
+      tracker.ownerAdvancesDuringHandoffWindow += 1;
       tracker.events.push({ order: ++tracker.eventOrder, kind: "owner-advance", oldConfigId: ids.oldConfigId });
       if (!tracker.ownerCallerFrame) {
         tracker.ownerCallerFrame = frames.slice(0, 12).map((item) => ({
@@ -922,7 +921,7 @@ async function startRuntime(version) {
     objects: new Map(),
     events: [],
     eventOrder: 0,
-    ownerAdvancesDuringHandoffProbe: 0,
+    ownerAdvancesDuringHandoffWindow: 0,
     gatewayContextCaptured: false,
     gatewayBatchAgentCount: 0,
     batchInternalsCaptured: false,
@@ -1063,7 +1062,7 @@ async function waitForCountEventsToSettle(inspector, tracker) {
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  throw new Error("Inspector count window did not settle within 30000 ms: " + JSON.stringify({ eventCount: tracker.events.length, ownerAdvancesDuringHandoffProbe: tracker.ownerAdvancesDuringHandoffProbe, trackedConfigObjects: tracker.objects.size }));
+  throw new Error("Inspector count window did not settle within 30000 ms: " + JSON.stringify({ eventCount: tracker.events.length, ownerAdvancesDuringHandoffWindow: tracker.ownerAdvancesDuringHandoffWindow, trackedConfigObjects: tracker.objects.size }));
 }
 
 async function waitForReloadPublication(inspector, expectedTimeoutSeconds, version, revision) {
@@ -1093,7 +1092,7 @@ async function measureReload(runtime, condition, mode, shouldProfile, pairIndex)
     tracker.objects.clear();
     tracker.events.length = 0;
     tracker.eventOrder = 0;
-    tracker.ownerAdvancesDuringHandoffProbe = 0;
+    tracker.ownerAdvancesDuringHandoffWindow = 0;
     tracker.ownerCallerFrame = null;
     tracker.fingerprintCallerFrame = null;
     tracker.serializationCallerFrame = null;
@@ -1275,7 +1274,7 @@ async function measureReload(runtime, condition, mode, shouldProfile, pairIndex)
       catalogOwnerTraces: tracker.catalogOwnerTraces,
       handoffProbeExecuted: tracker.handoffProbeExecuted,
       handoffProbeResults: tracker.handoffProbeResults,
-      ownerAdvancesDuringHandoffProbe: tracker.ownerAdvancesDuringHandoffProbe,
+      ownerAdvancesDuringHandoffWindow: tracker.ownerAdvancesDuringHandoffWindow,
       countWindow,
       events: tracker.events,
       objectCounts,
@@ -1398,7 +1397,7 @@ try {
 
 if (input.diagnosticOnly === true) {
   const sample = countSamples[0];
-  console.log("VINCENT_HANDOFF_DIAGNOSTIC_ONLY " + JSON.stringify({ mainSha: MAIN_SHA, candidateSha: CANDIDATE_SHA, side, targetAgents: TARGET_AGENTS, preparedCatalogOwnerWarmup: sample?.preparedCatalogOwnerWarmup, handoffProbeResults: sample?.countEvidence?.handoffProbeResults, breakpointHits: sample?.countEvidence?.breakpointHits, gatewayBatchAgentCount: sample?.countEvidence?.gatewayBatchAgentCount, catalogOwnerTraces: sample?.countEvidence?.catalogOwnerTraces, objectCounts: sample?.countEvidence?.objectCounts, fingerprintCallerFrame: sample?.countEvidence?.fingerprintCallerFrame, serializationCallerFrame: sample?.countEvidence?.serializationCallerFrame, ownerAdvancesDuringHandoffProbe: sample?.countEvidence?.ownerAdvancesDuringHandoffProbe }));
+  console.log("VINCENT_HANDOFF_DIAGNOSTIC_ONLY " + JSON.stringify({ mainSha: MAIN_SHA, candidateSha: CANDIDATE_SHA, side, targetAgents: TARGET_AGENTS, preparedCatalogOwnerWarmup: sample?.preparedCatalogOwnerWarmup, handoffProbeResults: sample?.countEvidence?.handoffProbeResults, breakpointHits: sample?.countEvidence?.breakpointHits, gatewayBatchAgentCount: sample?.countEvidence?.gatewayBatchAgentCount, catalogOwnerTraces: sample?.countEvidence?.catalogOwnerTraces, objectCounts: sample?.countEvidence?.objectCounts, fingerprintCallerFrame: sample?.countEvidence?.fingerprintCallerFrame, serializationCallerFrame: sample?.countEvidence?.serializationCallerFrame, ownerAdvancesDuringHandoffWindow: sample?.countEvidence?.ownerAdvancesDuringHandoffWindow }));
   await rm(workRoot, { recursive: true, force: true });
   await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(0);
@@ -1457,8 +1456,8 @@ const candidateCacheHits = countTotal(candidateCount, "hashCacheHits");
 const baselineRepeated = baselineCount.countEvidence.objectCounts.filter((object) => object.actualSerializations > 1).length;
 const candidateRepeated = candidateCount.countEvidence.objectCounts.filter((object) => object.actualSerializations > 1).length;
 const baselineAtMostOncePerObject = baselineCount.countEvidence.objectCounts.every((object) => object.actualSerializations <= 1);
-const ownerAdvancesAbsent = baselineCount.countEvidence.ownerAdvancesDuringHandoffProbe === 0
-  && candidateCount.countEvidence.ownerAdvancesDuringHandoffProbe === 0;
+const ownerAdvancesAbsent = baselineCount.countEvidence.ownerAdvancesDuringHandoffWindow === 0
+  && candidateCount.countEvidence.ownerAdvancesDuringHandoffWindow === 0;
 const handoffProbeObserved = baselineCount.countEvidence.gatewayContextCaptured
   && candidateCount.countEvidence.gatewayContextCaptured
   && baselineCount.countEvidence.batchInternalsCaptured
@@ -1478,7 +1477,7 @@ report.serializationCountComparison = {
   actualSerializationTotals: { main: baselineSerializations, candidate: candidateSerializations },
   helperCallTotals: { main: baselineHelperCalls, candidate: candidateHelperCalls },
   cacheHitTotals: { main: baselineCacheHits, candidate: candidateCacheHits },
-  ownerAdvancesDuringHandoffProbe: { main: baselineCount.countEvidence.ownerAdvancesDuringHandoffProbe, candidate: candidateCount.countEvidence.ownerAdvancesDuringHandoffProbe },
+  ownerAdvancesDuringHandoffWindow: { main: baselineCount.countEvidence.ownerAdvancesDuringHandoffWindow, candidate: candidateCount.countEvidence.ownerAdvancesDuringHandoffWindow },
   helperCallsSaved: baselineHelperCalls - candidateHelperCalls,
   perObjectCounts: { main: baselineCount.countEvidence.objectCounts, candidate: candidateCount.countEvidence.objectCounts },
   repeatedSerializationObjects: { main: baselineRepeated, candidate: candidateRepeated },
